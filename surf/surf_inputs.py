@@ -164,7 +164,7 @@ def get_MAS_boundary_conditions(cr=np.nan, observatory='', runtype='', runnumber
 
                         # See if this br file exists using requests
                         try:
-                            resp = requests.head(url, verify=False, timeout=10)
+                            resp = requests.head(url, timeout=10, allow_redirects=True)
                             if resp.status_code < 400:
                                 foundfile = True
                         except requests.RequestException:
