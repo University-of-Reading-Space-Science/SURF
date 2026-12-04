@@ -23,7 +23,6 @@ NUMBA_CACHE = _CONSTANTS['numba_cache']
 AU_M = 1.496e11
 PUI_REFERENCE_RADIUS_M = AU_M
 PUI_SLOWDOWN_PER_AU = 0.0027
-TWO_PI = 2 * np.pi
 del _CONSTANTS
 
 
@@ -171,103 +170,6 @@ def _catch_up_particles_huxt_batch(
 
 
 # Boundary conditions
-
-@njit(cache=NUMBA_CACHE)
-def _eval_boundary(mode, xs, ys, params, t):
-    """Evaluate a tabulated boundary condition at a model time.
-
-    Parameters
-    ----------
-    mode : int
-        0 for a constant ``ys[0]``; 1 for a time series sampled at
-        ``xs + params[0]``; 2 for a Carrington longitude map, with ``xs`` and
-        ``ys`` padded as by :func:`periodic_boundary`.
-    xs, ys : ndarray
-        Sample positions and values.
-    params : ndarray
-        Time offset, longitude at the offset time (rad) and angular speed
-        (rad/s). Only the time offset is used for mode 1.
-    t : float
-        Model time, in s.
-
-    Returns
-    -------
-    float
-        Boundary value at ``t``.
-    """
-    if mode == 0:
-        return ys[0]
-    if mode == 1:
-        return np.interp(t + params[0], xs, ys)
-    lon = (params[1] - params[2] * (t + params[0])) % TWO_PI
-    return np.interp(lon, xs, ys)
-
-
-def constant_boundary(value):
-    """Return the tabulated form of a constant boundary condition.
-
-    Parameters
-    ----------
-    value : float
-        Boundary value.
-
-    Returns
-    -------
-    tuple
-        ``(mode, xs, ys, params)`` for :func:`_eval_boundary`.
-    """
-    return 0, np.zeros(1), np.array([float(value)]), np.zeros(3)
-
-
-def time_series_boundary(times, values, offset=0.0):
-    """Return the tabulated form of a boundary time series.
-
-    Parameters
-    ----------
-    times, values : array_like
-        Increasing sample times, in s, and boundary values.
-    offset : float, optional
-        Added to the model time before interpolating, in s.
-
-    Returns
-    -------
-    tuple
-        ``(mode, xs, ys, params)`` for :func:`_eval_boundary`.
-    """
-    return (1, np.ascontiguousarray(times, dtype=float),
-            np.ascontiguousarray(values, dtype=float), np.array([float(offset), 0.0, 0.0]))
-
-
-def periodic_boundary(lons, values, lon0, omega, offset=0.0):
-    """Return the tabulated form of a Carrington longitude map.
-
-    The boundary at time ``t`` is the map at longitude ``lon0 - omega * (t + offset)``,
-    interpolated periodically, as by ``np.interp(..., period=2*pi)``.
-
-    Parameters
-    ----------
-    lons, values : array_like
-        Map longitudes, in rad, and boundary values.
-    lon0 : float
-        Longitude at time ``-offset``, in rad.
-    omega : float
-        Rotation rate, in rad/s.
-    offset : float, optional
-        Added to the model time, in s.
-
-    Returns
-    -------
-    tuple
-        ``(mode, xs, ys, params)`` for :func:`_eval_boundary`.
-    """
-    xs = np.asarray(lons, dtype=float) % TWO_PI
-    order = np.argsort(xs)
-    xs = xs[order]
-    ys = np.asarray(values, dtype=float)[order]
-    xs = np.concatenate((xs[-1:] - TWO_PI, xs, xs[:1] + TWO_PI))
-    ys = np.concatenate((ys[-1:], ys, ys[:1]))
-    return 2, xs, ys, np.array([float(offset), float(lon0), float(omega)])
-
 
 def _plasma_boundary(t_grid, v_bc, rho_bc, T_bc, bc_times):
     """Check and tabulate the velocity, density and temperature boundary conditions.
@@ -1159,8 +1061,8 @@ class CompressibleSolver:
 
 
 def create_solver(r_grid, gamma=1.5, method='hllc-plm', cfl=None, verbose=False,
-                  pui=False, **kwargs):
-    """Create a configured hydrodynamic or MHD solver.
+                  pui=False):
+    """Create a configured hydrodynamic solver.
     
     Parameters
     ----------
@@ -1169,34 +1071,20 @@ def create_solver(r_grid, gamma=1.5, method='hllc-plm', cfl=None, verbose=False,
     gamma : float, optional
         Adiabatic index.
     method : str, optional
-        ``'hllc-{pcm|plm}[-{euler|rk2}]'`` for hydrodynamics or
-        ``'mhd-{pcm|plm}[-{euler|rk2}]'`` for ideal MHD.
+        ``'hllc-{pcm|plm}[-{euler|rk2}]'``.
     cfl : float, optional
         CFL number. The default depends on the numerical method.
     verbose : bool, optional
         Retained for compatibility; solvers do not write terminal output.
     pui : bool, optional
         Apply empirical pick-up-ion deceleration to hydrodynamic solutions.
-    **kwargs
-        Additional MHD solver options.
         
     Returns
     -------
-    CompressibleSolver or MHDSolver
+    CompressibleSolver
         Configured solver.
     """
     parts = method.lower().split('-')
-
-    if parts[0] == 'mhd':
-        from surf.surf_mhd import MHDSolver
-        if len(parts) > 3:
-            raise ValueError('MHD method format is mhd-{pcm|plm}-{euler|rk2}')
-        return MHDSolver(
-            r_grid, gamma=gamma, cfl=cfl, verbose=verbose, pui=pui,
-            reconstruction=parts[1] if len(parts) > 1 else 'plm',
-            time_integration=parts[2] if len(parts) > 2 else 'rk2', **kwargs)
-    if kwargs:
-        raise TypeError(f"Unexpected hydro solver options: {', '.join(kwargs)}")
     
     reconstruction = parts[1] if len(parts) > 1 else 'plm'
     time_int = parts[2] if len(parts) > 2 else 'euler'
@@ -1303,19 +1191,18 @@ def list_available_methods():
     print("""Available compressible solvers
     
 SURF names:
-  hydro      HLLC + PLM + RK2       mhd      HLL + PLM + RK2
-  hydro-pcm  HLLC + PCM + Euler     mhd-pcm  HLL + PCM + Euler
+  hydro      HLLC + PLM + RK2
+  hydro-pcm  HLLC + PCM + Euler
   hydro variants also accept the -pui suffix.
     
 create_solver() methods:
   hllc[-{pcm|plm}[-{euler|rk2}]]
-  mhd[-{pcm|plm}[-{euler|rk2}]]
-  Defaults: hllc-plm uses Euler; mhd uses PLM + RK2.
+  Defaults: hllc-plm uses Euler.
     
 SURF() defaults to the incompressible huxt solver.""")
     
     return {
-        'physics': ['hydro', 'mhd'],
+        'physics': ['hydro'],
         'reconstruction': ['pcm', 'plm'],
         'time_integrator': ['euler', 'rk2'],
     }

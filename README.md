@@ -67,18 +67,11 @@ pytest
 The suite takes around a minute on a modest laptop; the first run takes longer while Numba compiles and caches the solvers. [`tests/test_surf.py`](tests/test_surf.py) contains two kinds of test:
 
 * Verification tests check behaviour any correct version of SURF must show: the HUXt steady state matches its analytic acceleration profile, the hydro solver conserves mass flux, parallel runs match serial runs, and saved runs reload unchanged.
-* Regression tests rerun reference simulations covering the HUXt, hydro and MHD solvers (including CMEs, magnetic polarity, streaklines, time-dependent boundaries and chunked runs) and compare them with `tests/reference_data/surf_regression.npz`. They fail if SURF's numerical output changes.
+* Regression tests rerun reference simulations covering the HUXt and hydro solvers (including CMEs, magnetic polarity, streaklines, time-dependent boundaries and chunked runs) and compare them with `tests/reference_data/surf_regression.npz`. They fail if SURF's numerical output changes.
 
 If a change to the output is intended, for example a bug fix, regenerate the reference data with `python tests/generate_reference_data.py` and record the reason in the commit message.
 
 ## Usage
-
-SURF also includes a native spherical ideal-MHD solver: select `solver='mhd'`
-and provide physical fields through `mhd_boundary`, for example
-`{'br': 10*u.nT, 'bt': -20*u.nT}`. It uses the existing simulation, tracer,
-restart and HDF5 framework without an external MHD code. See the
-[MHD guide and model review](docs/mhd.md) for examples, equations, units,
-boundary constraints and verification.
 
 Some examples of how to use HUXt can be found in [`surf_examples.ipynb`](huxt/notebooks/HUXt_examples.ipynb), which can be opened using the `surf-open-examples` command after installation.
 
