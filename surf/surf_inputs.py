@@ -1634,7 +1634,7 @@ def get_DONKI_coneCMEs(startdate, enddate, mostAccOnly='true', catalog='ALL', fe
 
     print(f"Attempting query: {url}")
     # read the json file
-    with urlopen(url) as response:
+    with urlopen(url, timeout=30) as response:
         if response.status == 200:
             data = json.loads(response.read().decode("utf-8"))
 

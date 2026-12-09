@@ -1155,7 +1155,7 @@ def get_DONKI_ICMEs(startdate, enddate, location='Earth', ICME_duration=1.5 * u.
     url = url_head + startdate_str + '&endDate=' + stopdate_str
 
     # Read the JSON response.
-    response = urlopen(url)
+    response = urlopen(url, timeout=30)
 
     if response.status == 200:
         data = json.loads(response.read().decode("utf-8"))
