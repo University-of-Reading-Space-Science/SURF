@@ -339,7 +339,7 @@ class ConeCME:
         lon = zerototwopi(longitude.to(u.rad).value) * u.rad
         self.longitude = lon  # User-supplied Longitudinal launch direction of the CME
         self.latitude = latitude.to(u.rad)  # Latitude launch direction of the CME
-        self.v = v  # CME nose speed
+        self.v = v.to(u.km / u.s)  # CME nose speed
         self.width = width  # Angular width
         self.initial_height = initial_height  # Initial CME height (should = SURF inner boundary)
         self.radius = self.initial_height * np.tan(self.width / 2.0)  # Initial radius of CME
@@ -393,7 +393,7 @@ class ConeCME:
                           self.longitude_surf.to('rad').value,
                           self.latitude.to('rad').value,
                           self.width.to('rad').value, 
-                          self.v.value, 
+                          self.v.to(u.km / u.s).value,
                           self.initial_height.to('km').value,
                           self.radius.to('km').value, 
                           self.thickness.to('km').value, 
