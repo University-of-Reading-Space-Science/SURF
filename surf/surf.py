@@ -58,10 +58,7 @@ class Observer:
         if body.upper() in bodies:
             self.body = body.upper()
         else:
-            print(f"Warning, body {body} not recognised.")
-            print(f"Only {bodies} are valid.")
-            print("Defaulting to Earth")
-            self.body = "EARTH"
+            raise ValueError(f"Warning, body {body} not recognised. Only {bodies} are valid.")
 
         # synth_heeq_pos is only valid for a SYNTHETIC observer.
         if synth_heeq_pos is not None and self.body != "SYNTHETIC":
