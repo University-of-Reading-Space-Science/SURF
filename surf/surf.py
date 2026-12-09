@@ -79,6 +79,7 @@ class Observer:
             # STEREO-A and ACE have shorter lengths of ephemeris data. Check requested times
             # Check that all requested times fall within the span of the ephemeris.
             if np.any(times < all_time[0]) or np.any(times > all_time[-1]):
+                ephem.close()
                 raise ValueError(
                     f"{body} ephemeris spans {all_time[0].isot} to {all_time[-1].isot}."
                     f" One or more requested times fall outside this range."
