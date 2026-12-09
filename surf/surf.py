@@ -830,9 +830,9 @@ class SURF:
             raise ValueError("nlon must be a positive integer")
         if dr <= 0 * u.solRad:
             raise ValueError("dr must be positive")
-        if v_max <= 0 * (u.km / u.s):
+        if v_max <= 0 * self.kms:
             raise ValueError("v_max must be positive")
-        self.v_max = v_max.to((u.km / u.s))
+        self.v_max = v_max.to(self.kms)
         self.nlon_full = int(nlon)
         del constants
 
@@ -878,7 +878,10 @@ class SURF:
             # check that the implicit time step from vlong is not comparable to the SURF timestep
             assert v_boundary.size < 4600  # this equates to about 9 mins
 
-            self.v_boundary = v_boundary
+            self.v_boundary = v_boundary.to(self.kms)
+            if np.any(self.v_boundary > self.v_max):
+                raise ValueError("Input v_boundary exceeds model v_max")
+
             # generate the long grid for this v profile
             nv = len(v_boundary)
             dlon = 2 * np.pi / nv
@@ -912,7 +915,7 @@ class SURF:
             if np.all(np.isnan(rho_boundary)):
                 # Calculate density using empirical velocity-density relation derived from 
                 # OMNI data mapped via Parker nozzle solution
-                v_kms = self.v_boundary.to((u.km / u.s)).value
+                v_kms = self.v_boundary.to(self.kms).value
                 r_inner = r_min.to(u.solRad).value
                 n_sw, _ = get_density_temperature_from_velocity(v_kms, r_inner, gamma=self.gamma)
                 
@@ -933,7 +936,7 @@ class SURF:
             if np.all(np.isnan(temp_boundary)):
                 # Calculate temperature using empirical velocity-temperature relation
                 # derived from OMNI data mapped via Parker nozzle solution
-                v_kms = self.v_boundary.to((u.km / u.s)).value
+                v_kms = self.v_boundary.to(self.kms).value
                 r_inner = self.r[0].to(u.solRad).value
                 _, temp_from_velocity = get_density_temperature_from_velocity(
                     v_kms, r_inner, gamma=self.gamma)
@@ -1044,6 +1047,8 @@ class SURF:
                                          return_indices=True)
 
             self.input_v_ts = input_v_ts[:, y_ind]
+            if np.any(self.input_v_ts > self.v_max):
+                raise ValueError("Input v_ts exceeds model v_max")
             self.model_time = input_t_ts
             self.buffertime = np.maximum(-input_t_ts[0], 0 * u.s)
             self.input_v_ts_flag = True
@@ -1321,7 +1326,7 @@ class SURF:
                               period=2 * np.pi)
             
             # convert from cr longitude to timesolve
-            vinput = np.flipud(vinit) * (u.km / u.s)
+            vinput = np.flipud(vinit) * self.kms
 
             # Additional safety check
             if vinput.size != self.input_v_ts.shape[0]:
@@ -1751,7 +1756,7 @@ class SURF:
         if hasattr(self, 'compressible') and self.compressible:
             if hasattr(self, 'v_boundary') and hasattr(self, 'temp_boundary'):
                 # Recalculate temperature using new gamma value
-                v_kms = self.v_boundary.to((u.km / u.s)).value
+                v_kms = self.v_boundary.to(self.kms).value
                 r_inner = self.r[0].to(u.solRad).value
                 _, temp_from_velocity = get_density_temperature_from_velocity(
                     v_kms, r_inner, gamma=self.gamma)
