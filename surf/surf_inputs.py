@@ -997,8 +997,8 @@ def get_CorTom_vr_map(filepath):
     Maps are not transformed - make sure the CorTom maps are Carrington maps
 
     Args:
-        filepath: String, The filepath for the CorTom data. Accepts either the CorTom pickle
-                  files or the IDL save .dat files. File must end in either .pkl or .dat.
+        filepath: String, The filepath for the CorTom data. Accepts either CorTom pickle
+                  files, HDF5 files or the IDL .dat files. File must end in .pkl, .hdf5 or .dat.
     Returns:
         vr_map: numpy array of solar wind speed as a Carrington longitude-latitude map. In km/s
         vr_lats: numpy array of the latitudes for the Vr map, in radians from trhe equator
@@ -1011,43 +1011,56 @@ def get_CorTom_vr_map(filepath):
 
     assert filepath.is_file()
 
-    if filepath.suffix == '.dat':
+    if filepath.suffix == ".dat":
         # IDL save file from Aber repository
         cortom_data = readsav(filepath)
-        vr_map = copy.copy(cortom_data['velocity'])
-        vr_colat = copy.copy(cortom_data['colat_rad'])
-        vr_longs = copy.copy(cortom_data['lon_rad'])
+        vr_map = copy.copy(cortom_data["velocity"])
+        vr_colat = copy.copy(cortom_data["colat_rad"])
+        vr_longs = copy.copy(cortom_data["lon_rad"])
 
-        # Convert colatitude to latitude and flip so south pole at bottom
-        vr_lats = np.pi / 2 - vr_colat
-        vr_lats = np.flipud(vr_lats)
-        vr_map = np.flipud(vr_map)
-
-    elif filepath.suffix == '.pkl':
+    elif filepath.suffix == ".pkl":
+        print("Pickle format cortom files are deprecated and will be removed in a future release.")
         # Pickled Cortom output from local or UKMO API
         with open(filepath, "rb") as file:
             data = pickle.load(file)
 
-        vr_map = data['velocity']
-        vr_colat = data['colat']
-        vr_longs = data['lon']
+        vr_map = data["velocity"]
+        vr_colat = data["colat"]
+        vr_longs = data["lon"]
         vr_map = np.swapaxes(vr_map, 0, 1)
 
-        # Convert colatitude to latitude and flip so south pole at bottom
-        vr_lats = np.pi / 2 - vr_colat
-        vr_lats = np.flipud(vr_lats)
-        vr_map = np.flipud(vr_map)
+    elif filepath.suffix == ".hdf5":
+        # Load a CORTOM HDF5 file.
+        with h5py.File(filepath, "r") as h5file:
+            if h5file.attrs.get("format", "") != "cortom-hdf5":
+                raise ValueError(f"Not a CorTom HDF5 file: {filepath!s}")
+
+            vr_map = h5file["velocity"][:]
+            vr_colat = h5file["colat"][:]
+            vr_longs = h5file["lon"][:]
+
+        vr_map = np.swapaxes(vr_map, 0, 1)
+
     else:
-        raise ValueError(f"Filename must have extension of either dat or pkl: {filepath}")
+        raise ValueError(
+            f"Filename must have extension of either dat, pkl, or hdf5: {filepath}"
+        )
+
+    # Convert colatitude to latitude and flip so south pole at bottom
+    vr_lats = np.pi / 2 - vr_colat
+    vr_lats = np.flipud(vr_lats)
+    vr_map = np.flipud(vr_map)
 
     # now rotate onto a 0 to 360 grid
     n_lon = len(vr_longs)
     vr_longs_out = np.linspace(np.pi / n_lon, 2 * np.pi - np.pi / n_lon, num=n_lon)
     vr_map_out = vr_map * np.nan
-    for nlat in range(0, len(vr_lats)):
-        vr_map_out[nlat, :] = np.interp(vr_longs_out, vr_longs, vr_map[nlat, :], period=2 * np.pi)
+    for nlat in range(len(vr_lats)):
+        vr_map_out[nlat, :] = np.interp(
+            vr_longs_out, vr_longs, vr_map[nlat, :], period=2 * np.pi
+        )
 
-    return vr_map_out * (u.km / u.s), vr_longs_out * u.rad, vr_lats * u.rad
+    return vr_map_out * km_per_s, vr_longs_out * rad, vr_lats * rad
 
 
 def get_CorTom_long_profile(filepath, lat=0.0 * u.deg):
