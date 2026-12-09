@@ -1476,12 +1476,27 @@ def _load_scaler_no_sklearn(filepath):
             sys.modules[mod_name] = types.ModuleType(mod_name)
             injected.append(mod_name)
 
-    sys.modules['sklearn.preprocessing'].StandardScaler = _NumpyScaler
-    sys.modules['sklearn.preprocessing._data'].StandardScaler = _NumpyScaler
+    _missing = object()
+    scaler_targets = [
+        (sys.modules['sklearn.preprocessing'], 'StandardScaler'),
+        (sys.modules['sklearn.preprocessing._data'], 'StandardScaler'),
+    ]
+    original_scalers = [
+        (module, attribute, getattr(module, attribute, _missing))
+        for module, attribute in scaler_targets
+    ]
+
+    for module, attribute, _ in original_scalers:
+        setattr(module, attribute, _NumpyScaler)
 
     try:
         scaler = joblib.load(filepath)
     finally:
+        for module, attribute, original in original_scalers:
+            if original is _missing:
+                delattr(module, attribute)
+            else:
+                setattr(module, attribute, original)
         for mod_name in injected:
             del sys.modules[mod_name]
 
