@@ -1704,7 +1704,6 @@ def get_observer_timeseries(model, observer='Earth', suppress_warning=False):
 
             bpol[t] = np.nan
             speed[t] = np.nan
-            print('Outside model domain')
         else:
             # find the nearest R coord
             id_r = np.argmin(np.abs(model.r.value - obs_pos.r[t].value))
@@ -1730,6 +1729,10 @@ def get_observer_timeseries(model, observer='Earth', suppress_warning=False):
                     density[t] = rho_interp / m_p / 1e6  # Convert to protons/cm³
                     temperature[t] = np.interp(model_lon_obs[t], model.lon.value,
                                                model.temp_grid[t, id_r, :].value,  period=2 * np.pi)
+
+    if np.any(np.isnan(speed)):
+        print('get_observer_timeseries: Some coordinates are outside of the model domain and so'
+              'the interpolation has returned nan values.')
 
     time = pd.to_datetime(time, unit='D', origin='julian')
 
@@ -1915,7 +1918,7 @@ def get_horizons_body_for_SURF(t_start, t_stop, step='12H', naif_code=799, body_
     }
 
 
-def plot_earth_timeseries(model, plot_omni=True, save=False, tag='', timefromrunstart='False',
+def plot_earth_timeseries(model, plot_omni=True, save=False, tag='', timefromrunstart=False,
                           insitu_source='OMNI'):
     """
     A function to plot the SURF Earth time series. With option to download and plot OMNI data.
@@ -1926,7 +1929,7 @@ def plot_earth_timeseries(model, plot_omni=True, save=False, tag='', timefromrun
         insitu_source: ``'OMNI'`` or ``'SWPC'`` observation source.
         save: Boolean, if True saves plot
         tag: String, tag string to append to the plot title
-        timefromrunstart: String 'True'/'False', if 'True' plots against time from run start in days
+        timefromrunstart: Boolean, if True plots against time from run start in days
     Returns:
         fig : Figure handle
         axs : Axes handles
@@ -1950,7 +1953,7 @@ def plot_earth_timeseries(model, plot_omni=True, save=False, tag='', timefromrun
 
     # instead of plotting against absolute time,
     # plot against time from start of model run (i.e. t=0 at model start time)
-    if timefromrunstart == 'True':
+    if timefromrunstart:
         times = model.time_out.to(u.day).value
         plot_omni = False
     else:
@@ -2053,7 +2056,8 @@ def plot_earth_timeseries(model, plot_omni=True, save=False, tag='', timefromrun
         # by every panel and therefore also removes the bottom date labels.
         # Hide labels only on this axes without modifying the shared formatter.
         axs[i].tick_params(axis='x', which='both', labelbottom=False)
-    if timefromrunstart == 'True':
+
+    if timefromrunstart:
         axs[-1].set_xlabel('Time from run start (days)')
     else:
         axs[-1].set_xlabel('Date')
@@ -2634,12 +2638,16 @@ def trace_field_line_out(v_trl_kms, longrid_rad, rgrid_km, tgrid_s, start_lon, t
     nt = len(tgrid_s)
     nlon = len(longrid_rad)
     nr = len(rgrid_km)
-    
-    # check the dimensions of the grid
-    assert len(v_trl_kms[:, 0, 0]) == nt
-    assert len(v_trl_kms[0, :, 0]) == nr
-    assert len(v_trl_kms[0, 0, :]) == nlon
-    
+
+    if len(v_trl_kms[:, 0, 0]) != nt:
+        raise ValueError("v_trl_kms[:, 0, 0] and tgrid_s must have the same length")
+
+    if len(v_trl_kms[0, :, 0]) != nr:
+        raise ValueError("v_trl_kms[0, :, 0] and rgrid_km must have the same length")
+
+    if len(v_trl_kms[0, 0, :]) != nlon:
+        raise ValueError("v_trl_kms[0, 0, :] and longrid_rad must have the same length")
+
     dt_phi_s = rot_period_s / nlon
     dt_s = tgrid_s[1] - tgrid_s[0]
 
@@ -2850,7 +2858,8 @@ def find_Earth_connected_field_line(model, time):
         optimal_t: The time step at the field line start, in seconds from start of model run
     """
 
-    assert model.dt_scale == 1
+    if model.dt_scale != 1:
+        raise ValueError("model.dt_scale must be 1 for field line tracing")
 
     buffertime = 6 * u.day  # the tracing this time before the ballistic start time estimate
     buffer_time_s = buffertime.to(u.s).value
@@ -2997,8 +3006,9 @@ def run_WSA_SURF_td_wedge_about_observer(start_dt, stop_dt, vel_path, vel_format
     
     obj_min_r = np.min(coords['r_AU']) * 215
     obj_max_r = np.max(coords['r_AU']) * 215  
-    
-    assert obj_min_r >= r_min.to(u.solRad).value
+
+    if obj_min_r < r_min.to(u.solRad).value:
+        raise ValueError("obj_min_r must be greater than or equal to r_min.to(u.solRad).value")
 
     minlat = np.floor(obj_min_lat)
     maxlat = np.ceil(obj_max_lat)

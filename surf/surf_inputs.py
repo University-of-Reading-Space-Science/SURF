@@ -85,7 +85,8 @@ def get_MAS_boundary_conditions(cr=np.nan, observatory='', runtype='', runnumber
     flag: Integer, 1 = successful download. 0 = files exist, -1 = no file found.
     """
 
-    assert not np.isnan(cr)
+    if np.isnan(cr):
+        raise ValueError("cr must be a valid Carrington rotation number")
 
     # The order of preference for different MAS run results
     overwrite = False
@@ -238,7 +239,8 @@ def read_MAS_vr_br(cr):
     brfilename = 'HelioMAS_CR' + str(int(cr)) + '_br_r0.h5'
 
     filepath = boundary_dir.joinpath(vrfilename)
-    assert filepath.exists(), f"HDF5 file not found: {filepath}. Run get_MAS_boundary_conditions()."
+    if not filepath.exists():
+        raise FileNotFoundError(f"HDF5 file not found: {filepath}. Run get_MAS_boundary_conditions().")
 
     with h5py.File(str(filepath), 'r') as file:
         mas_vr_xa = np.array(file['fakeDim0'][:])
@@ -251,7 +253,8 @@ def read_MAS_vr_br(cr):
     mas_vr_xm = mas_vr_xm * u.rad
 
     filepath = boundary_dir.joinpath(brfilename)
-    assert filepath.exists(), f"HDF5 file not found: {filepath}. Run get_MAS_boundary_conditions()."
+    if not filepath.exists():
+        raise FileNotFoundError(f"HDF5 file not found: {filepath}. Run get_MAS_boundary_conditions().")
 
     with h5py.File(str(filepath), 'r') as file:
         mas_br_xa = np.array(file['fakeDim0'][:])
@@ -278,16 +281,19 @@ def get_MAS_long_profile(cr, lat=0.0 * u.deg):
         vr_in: Solar wind speed as a function of Carrington longitude at the solar equator.
                Interpolated to HUXt longitudinal resolution. np.array (NDIM = 1) in units of km/s
     """
-    assert cr > 0 and not np.isnan(cr)
-    assert lat >= -90.0 * u.deg
-    assert lat <= 90.0 * u.deg
+    if cr < 0 | np.isnan(cr):
+        raise ValueError(f"{cr} is an invalid Carrington rotation number")
+
+    if np.abs(lat) > 90.0 * u.deg:
+        raise ValueError("Latitude must be between -90 and 90 degrees")
 
     # Convert angle from equator to angle down from N pole
     ang_from_north_pole = np.pi / 2 - (lat.to(u.rad)).value
 
     # Check the data exist, if not, download them
     flag = get_MAS_boundary_conditions(cr)
-    assert flag > -1
+    if flag <= -1:
+        raise ValueError(f"Data for Carrington rotation {cr} not found")
 
     # Read the HelioMAS speed data
     mas_vr, mas_vr_xa, mas_vr_xm, _, _, _ = read_MAS_vr_br(cr)
@@ -314,16 +320,19 @@ def get_MAS_br_long_profile(cr, lat=0.0 * u.deg):
         br_in: Br as a function of Carrington longitude at the solar equator.
                Interpolated to HUXt longitudinal resolution. np.array (NDIM = 1)
     """
-    assert (not np.isnan(cr)) and cr > 0
-    assert lat >= -90.0 * u.deg
-    assert lat <= 90.0 * u.deg
+    if cr < 0 | np.isnan(cr):
+        raise ValueError(f"{cr} is an invalid Carrington rotation number")
+
+    if np.abs(lat) > 90.0 * u.deg:
+        raise ValueError("Latitude must be between -90 and 90 degrees")
 
     # Convert angle from equator to angle down from N pole
     ang_from_N_pole = np.pi / 2 - (lat.to(u.rad)).value
 
     # Check the data exist, if not, download them
     flag = get_MAS_boundary_conditions(cr)
-    assert flag > -1
+    if flag <= -1:
+        raise ValueError(f"Data for Carrington rotation {cr} not found")
 
     # Read the HelioMAS B data
     _, _, _, mas_br, mas_br_xa, mas_br_xm = read_MAS_vr_br(cr)
@@ -353,7 +362,8 @@ def get_MAS_vr_map(cr):
         vr_longs: The Carrington longitudes for the Vr map, numpy array with units of radians
     """
 
-    assert (not np.isnan(cr)) and cr > 0
+    if cr < 0 | np.isnan(cr):
+        raise ValueError(f"{cr} is an invalid Carrington rotation number")
 
     # Check the data exist, if not, download them
     flag = get_MAS_boundary_conditions(cr)
@@ -393,7 +403,8 @@ def get_MAS_br_map(cr):
         vr_longs: The Carrington longitudes for the Vr map, numpy array with units of radians
     """
 
-    assert (not np.isnan(cr)) and cr > 0
+    if cr < 0 | np.isnan(cr):
+        raise ValueError(f"{cr} is an invalid Carrington rotation number")
 
     # Check the data exist, if not, download them
     flag = get_MAS_boundary_conditions(cr)
@@ -605,9 +616,11 @@ def map_vmap_inwards(v_map, v_map_lat, v_map_long, r_orig, r_new, b_map=np.nan, 
         b_map_new: (if b_orig input). B_r as a function of long.
     """
 
-    # Check the dimensions
-    assert len(v_map_lat) == len(v_map[:, 1])
-    assert len(v_map_long) == len(v_map[1, :])
+    if len(v_map_lat) != len(v_map[:, 1]):
+        raise ValueError("v_map_lat and v_map[:, 1] must have the same length")
+
+    if len(v_map_long) != len(v_map[1, :]):
+        raise ValueError("v_map_long and v_map[1, :] must have the same length")
 
     v_map_new = np.ones((len(v_map_lat), len(v_map_long)))
     b_map_new = np.ones((len(v_map_lat), len(v_map_long)))
@@ -624,8 +637,9 @@ def map_vmap_inwards(v_map, v_map_lat, v_map_long, r_orig, r_new, b_map=np.nan, 
 
         # check if b_pol needs mapping
         if np.isfinite(b_map).any():
-            # check the b abd v maps are the same dimensions
-            assert v_map.shape == b_map.shape
+            if v_map.shape != b_map.shape:
+                raise ValueError("v_map and b_map must have the same shape")
+
             b_map_new[ilat, :] = np.interp(v_map_long.value, phis_new.value, b_map[ilat, :],
                                            period=2 * np.pi)
 
@@ -654,7 +668,9 @@ def get_PFSS_maps(filepath):
         br_longs: numpy array of the Carrington longitudes for the Br map, in radians
     """
     filepath = Path(filepath)
-    assert filepath.exists()
+    if not filepath.exists():
+        raise FileNotFoundError(f"PFSS file {filepath} does not exist")
+
     with netcdf_file(str(filepath), 'r', mmap=False) as nc:
         br_map = nc.variables['br'][:].copy()
         vr_map = nc.variables['vr'][:].copy() * (u.km / u.s)
@@ -694,18 +710,23 @@ def get_WSA_maps(filepath):
         cr: Integer, Carrington rotation number
     """
     filepath = Path(filepath)
-    assert filepath.exists()
+    if not filepath.exists():
+        raise FileNotFoundError(f"WSA file {filepath} does not exist")
+
     hdul = fits.open(filepath)
 
     keys = hdul[0].header
-    assert 'CARROT' in keys
+    if 'CARROT' not in keys:
+        raise KeyError("CARROT key not found in WSA file header")
+
     cr_num = hdul[0].header['CARROT']
 
     # different versions of WSA data have different keywords?
     if 'GRID' in keys:
         dgrid = hdul[0].header['GRID'] * np.pi / 180
     else:
-        assert 'LONSTEP' in keys
+        if 'LONSTEP' not in keys:
+            raise KeyError("LONSTEP key not found in WSA file header")
         dgrid = hdul[0].header['LONSTEP'] * np.pi / 180
 
     # The map edge longitude is given by the CARRLONG variable.
@@ -913,9 +934,12 @@ def get_WSA_long_profile(filepath, lat=0.0 * u.deg):
     """
 
     filepath = Path(filepath)
-    assert lat >= -90.0 * u.deg
-    assert lat <= 90.0 * u.deg
-    assert filepath.is_file()
+
+    if not filepath.is_file():
+        raise FileNotFoundError(f"WSA file {filepath} does not exist")
+
+    if np.abs(lat.to(u.deg).value) > 90.0 * u.deg.value:
+        raise ValueError("Latitude must be between -90 and 90 degrees")
 
     vr_map, lon_map, lat_map, _, _, _, _ = get_WSA_maps(filepath)
 
@@ -944,9 +968,12 @@ def get_WSA_br_long_profile(filepath, lat=0.0 * u.deg):
     """
 
     filepath = Path(filepath)
-    assert lat >= -90.0 * u.deg
-    assert lat <= 90.0 * u.deg
-    assert filepath.is_file()
+
+    if not filepath.is_file():
+        raise FileNotFoundError(f"WSA file {filepath} does not exist")
+
+    if np.abs(lat.to(u.deg).value) > 90.0 * u.deg.value:
+        raise ValueError("Latitude must be between -90 and 90 degrees")
 
     _, lon_map, lat_map, br_map, _, _, _ = get_WSA_maps(filepath)
 
@@ -975,9 +1002,12 @@ def get_PFSS_long_profile(filepath, lat=0.0 * u.deg):
     """
 
     filepath = Path(filepath)
-    assert lat >= -90.0 * u.deg
-    assert lat <= 90.0 * u.deg
-    assert filepath.is_file()
+
+    if not filepath.is_file():
+        raise FileNotFoundError(f"PFSS file {filepath} does not exist")
+
+    if np.abs(lat.to(u.deg).value) > 90.0 * u.deg.value:
+        raise ValueError("Latitude must be between -90 and 90 degrees")
 
     vr_map, lon_map, lat_map, _, _, _ = get_PFSS_maps(filepath)
 
@@ -1009,7 +1039,13 @@ def get_CorTom_vr_map(filepath):
 
     filepath = Path(filepath)
 
-    assert filepath.is_file()
+    if not filepath.is_file():
+        raise FileNotFoundError(f"CorTom file {filepath} does not exist")
+
+    formats = ['.dat', '.pkl', '.hdf5', '.h5']
+
+    if filepath.suffix not in formats:
+        raise ValueError(f"WSA file {filepath} must be in one of the following formats: {formats}")
 
     if filepath.suffix == ".dat":
         # IDL save file from Aber repository
@@ -1029,7 +1065,7 @@ def get_CorTom_vr_map(filepath):
         vr_longs = data["lon"]
         vr_map = np.swapaxes(vr_map, 0, 1)
 
-    elif filepath.suffix == ".hdf5":
+    elif filepath.suffix == ".hdf5" or filepath.suffix == ".h5":
         # Load a CORTOM HDF5 file.
         with h5py.File(filepath, "r") as h5file:
             if h5file.attrs.get("format", "") != "cortom-hdf5":
@@ -1041,12 +1077,7 @@ def get_CorTom_vr_map(filepath):
 
         vr_map = np.swapaxes(vr_map, 0, 1)
 
-    else:
-        raise ValueError(
-            f"Filename must have extension of either dat, pkl, or hdf5: {filepath}"
-        )
-
-    # Convert colatitude to latitude and flip so south pole at bottom
+    # Convert colatitude to latitude and flip so south-pole at bottom
     vr_lats = np.pi / 2 - vr_colat
     vr_lats = np.flipud(vr_lats)
     vr_map = np.flipud(vr_map)
@@ -1060,7 +1091,7 @@ def get_CorTom_vr_map(filepath):
             vr_longs_out, vr_longs, vr_map[nlat, :], period=2 * np.pi
         )
 
-    return vr_map_out * km_per_s, vr_longs_out * rad, vr_lats * rad
+    return vr_map_out * u.km/u.s, vr_longs_out * u.rad, vr_lats * u.rad
 
 
 def get_CorTom_long_profile(filepath, lat=0.0 * u.deg):
@@ -1079,9 +1110,11 @@ def get_CorTom_long_profile(filepath, lat=0.0 * u.deg):
                Interpolated to the default HUXt longitudinal grid. np.array in units of km/s
     """
     filepath = Path(filepath)
-    assert lat >= -90.0 * u.deg
-    assert lat <= 90.0 * u.deg
-    assert filepath.is_file()
+    if not filepath.is_file():
+        raise FileNotFoundError(f"CorTom file {filepath} does not exist")
+
+    if np.abs(lat.to(u.deg).value) > 90.0 * u.deg.value:
+        raise ValueError("Latitude must be between -90 and 90 degrees")
 
     vr_map, lon_map, lat_map = get_CorTom_vr_map(filepath)
 
@@ -1313,7 +1346,9 @@ def ConeFile_to_ConeCME_list(model, filepath):
         cme_list: A list of ConeCME instances.
     """
     filepath = Path(filepath)
-    assert filepath.is_file()
+    if not filepath.is_file():
+        raise FileNotFoundError(f"Cone CME file {filepath} does not exist")
+
 
     cme_params = import_cone2bc_parameters(filepath)
     cme_list = cone_dict_to_cme_list(model, cme_params)
@@ -1331,7 +1366,8 @@ def ConeFile_to_ConeCME_list_time(filepath, time):
         cme_list: A list of ConeCME objects that correspond CMEs in a ConeFile
     """
     filepath = Path(filepath)
-    assert filepath.is_file()
+    if not filepath.is_file():
+        raise FileNotFoundError(f"Cone CME file {filepath} does not exist")
 
     cr, cr_lon_init = datetime2surfinputs(time)
     dummymodel = s.SURF(v_boundary=np.ones(128) * 400 * (u.km / u.s), simtime=1 * u.day,
@@ -1735,7 +1771,8 @@ def surf_td_input_from_WSA_runs(datadir, start_dt, stop_dt, latitude, deacc=True
     """
 
     datadir = Path(datadir)
-    assert datadir.is_dir()
+    if not datadir.is_dir():
+        raise NotADirectoryError("Directory of WSA files does not exist")
     
     def parse_format(filename, format_template):
         """

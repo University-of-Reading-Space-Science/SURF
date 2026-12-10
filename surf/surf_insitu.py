@@ -493,8 +493,9 @@ def generate_vCarr_from_OMNI(runstart, runend, nlon=None, omni_input=None, dt=1 
                and time
     """
 
-    # Check that corot_type is one of the accepted values.
-    assert corot_type == 'both' or corot_type == 'back' or corot_type == 'forward'
+    corot_types = ['both', 'back', 'forward']
+    if corot_type not in corot_types:
+        raise ValueError(f"Invalid corot_type: {corot_type}. Must be one of {corot_types}")
 
     # set the default longitude grid, check specified value
     all_lons, dlon, default_nlon = s.longitude_grid()
@@ -1054,7 +1055,8 @@ def remove_ICMEs(data_df, icmes, interpolate=True, icme_buffer=0.1 * u.day, inte
             for i in range(0, len(params)):
                 fill_vals.append(np.nan)
         else:
-            assert (len(params) == len(fill_vals))
+            if len(params) != len(fill_vals):
+                raise ValueError("Length of params and fill_vals must be the same")
 
         # loop through each ICME, determine the up and downstream conditions 
         # and interpolate through

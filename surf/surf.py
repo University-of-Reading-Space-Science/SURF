@@ -817,7 +817,8 @@ class SURF:
 
         # set the frame of reference. Synodic keeps ES line at 0 longitude.
         # sidereal means Earth moves to increasing longitude with time
-        assert frame in ['synodic', 'sidereal']
+        if frame not in ['synodic', 'sidereal']:
+            raise ValueError("frame must be either 'synodic' or 'sidereal'")
         self.frame = frame
         if frame == 'synodic':
             self.rotation_period = constants['synodic_period']  # Solar Synodic period from Earth.
@@ -874,7 +875,9 @@ class SURF:
             self.v_boundary_lons = lon_boundary
         elif not np.all(np.isnan(v_boundary)):
             # check that the implicit time step from vlong is not comparable to the SURF timestep
-            assert v_boundary.size < 4600  # this equates to about 9 mins
+            if v_boundary.size >= 4600:
+                raise ValueError("v_boundary size suggests implicit time step will be "
+                                 "incompatable to SURF timestep")
 
             self.v_boundary = v_boundary.to(self.kms)
             if np.any(self.v_boundary > self.v_max):
@@ -895,7 +898,9 @@ class SURF:
             self.b_boundary_lons = self.v_boundary_lons
         elif not np.all(np.isnan(b_boundary)):
             # check that the implicit time step from vlong is not comparable to the SURF timestep
-            assert b_boundary.size < 4600  # this equates to about 9 mins
+            if b_boundary.size >= 4600:
+                raise ValueError("b_boundary size suggests implicit time step will be "
+                                 "incompatable to SURF timestep")
 
             self.b_boundary = b_boundary
             self.track_b = True
@@ -923,7 +928,10 @@ class SURF:
                 self.rho_boundary = n_sw * m_p * 1e6 * (u.kg / u.m ** 3)
                 self.rho_boundary_lons = self.v_boundary_lons
             elif not np.all(np.isnan(rho_boundary)):
-                assert rho_boundary.size < 4600  # this equates to about 9 mins
+                if rho_boundary.size >= 4600:
+                    raise ValueError("rho_boundary size suggests implicit time step will be "
+                                     "incompatable to SURF timestep")
+
                 self.rho_boundary = rho_boundary
                 self._rho_boundary_init_ = self.rho_boundary.copy()
                 nrho = len(rho_boundary)
@@ -941,7 +949,10 @@ class SURF:
                 self.temp_boundary = temp_from_velocity * u.K
                 self.temp_boundary_lons = self.v_boundary_lons
             elif not np.all(np.isnan(temp_boundary)):
-                assert temp_boundary.size < 4600  # this equates to about 9 mins
+                if temp_boundary.size >= 4600:
+                    raise ValueError("temp_boundary size suggests implicit time step will be "
+                                     "incompatable to SURF timestep")
+
                 self.temp_boundary = temp_boundary
                 self._temp_boundary_init_ = self.temp_boundary.copy()
                 ntemp = len(temp_boundary)
@@ -1168,7 +1179,9 @@ class SURF:
 
         for cme in cmes:
             # sanity check the CME initial height is the same as the model inner boundary
-            assert self.r[0] == cme.initial_height
+            if cme.initial_height != self.r[0]:
+                raise ValueError("CME initial height does not match model inner boundary")
+
             # check CME speeds aren't so fast they will butt up against the CFL condition.
             if cme.v >= self.v_max:
                 raise ValueError(f'CME speed {cme.v} is larger than allowed for CFL limit'
@@ -1550,7 +1563,6 @@ class SURF:
             # HCS particles: inject at each polarity change
             # Also track the polarity direction for each crossing
             if self.track_b and n_hcs_max > 0:
-                hcs_r_init_lon = None
                 hcs_count = 0
                 if (hasattr(self, '_hcs_r_init')
                         and self._hcs_r_init is not None):
@@ -1915,7 +1927,7 @@ class SURF:
                     n_cme, next(iter(self._cme_r_init.values())).shape[0])
             # Create dummy CME list to sort the boundaries
             self.cmes = []
-            for n in range(0, n_cme):
+            for _ in range(0, n_cme):
                 cme = ConeCME(t_launch=0 * u.s, longitude=0 * u.deg,
                               width=0 * u.deg, v=0 * self.kms, thickness=0 * u.solRad)
                 self.cmes.append(cme)
@@ -2359,8 +2371,11 @@ class SURF3d:
             self.latitude_min, self.latitude_max, nlat=nlat)
         self.track_cmes = track_cmes
 
-        assert len(v_map_lat) == len(v_map[:, 1])
-        assert len(v_map_long) == len(v_map[1, :])
+        if len(v_map_lat) != len(v_map[:, 1]):
+            raise ValueError("v_map_lat and v_map[:, 1] must have the same length")
+
+        if len(v_map_long) != len(v_map[1, :]):
+            raise ValueError("v_map_long and v_map[1, :] must have the same length")
 
         # Get the SURF longitudinal grid
         longs, dlon, nlon = longitude_grid(
@@ -3268,9 +3283,14 @@ def latitude_grid(latitude_min=np.nan, latitude_max=np.nan, nlat=None):
         nlat: Number of latitude positions between given limits
     """
     # Check the inputs.
-    assert latitude_max > latitude_min
-    assert np.absolute(latitude_max) <= (np.pi / 2) * u.rad
-    assert np.absolute(latitude_min) <= (np.pi / 2) * u.rad
+    if latitude_max <= latitude_min:
+        raise ValueError("latitude_max must be greater than latitude_min")
+
+    if np.absolute(latitude_max) > (np.pi / 2) * u.rad:
+        raise ValueError("latitude_max must be less than or equal to pi/2 radians")
+
+    if np.absolute(latitude_min) > (np.pi / 2) * u.rad:
+        raise ValueError("latitude_min must be less than or equal to pi/2 radians")
 
     # Form the full longitude grid.
     if nlat is None:
@@ -3685,7 +3705,7 @@ def solve_radial(vinput, binput, iscmeinput, model_time, rrel, params,
 
     # Check if CMEs need to be tracked.
     do_cme = 0
-    if n_cme > 0 and (np.any(iscmeinput) > 0 or cme_r_init is not None):
+    if n_cme > 0 and (np.any(iscmeinput > 0) or cme_r_init is not None):
         do_cme = 1
 
     # Check if HCS needs to be tracked.
