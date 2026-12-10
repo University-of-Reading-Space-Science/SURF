@@ -1,21 +1,26 @@
 """Core classes and functions for setting up, running, saving, and loading SURF simulations."""
-import os
 
 import copy
 import errno
 import functools
+import os
 import warnings
-from appdirs import user_data_dir
-from astropy.constants import m_p
+from pathlib import Path
+
 import astropy.coordinates as acoords
-from astropy.time import Time, TimeDelta
 import astropy.units as u
 import h5py
-from joblib import Parallel, delayed
 import numpy as np
-from numba import jit
-from pathlib import Path
 import sunpy.coordinates as coords
+from appdirs import user_data_dir
+from astropy.constants import m_p
+from astropy.time import Time, TimeDelta
+from joblib import Parallel, delayed
+from numba import jit
+
+empty_array = np.array([])
+rho_unit = u.kg / u.m**3
+v_unit = u.km / u.s
 
 
 class Observer:
@@ -49,8 +54,8 @@ class Observer:
 
     def __init__(self, body, times, synth_heeq_pos=None):
         """
-            body: String indicating which body to look up the positions of.
-            times: A list/array of Astropy Times to interpolate the coordinate of the selected body.
+        body: String indicating which body to look up the positions of.
+        times: A list/array of Astropy Times to interpolate the coordinate of the selected body.
         """
         craft = ["ACE", "STA", "STB", "PSP", "SOLO", "ULYSSES", "SYNTHETIC"]
         planets = ["MERCURY", "VENUS", "EARTH", "MARS", "JUPITER", "SATURN"]
@@ -58,7 +63,9 @@ class Observer:
         if body.upper() in bodies:
             self.body = body.upper()
         else:
-            raise ValueError(f"Warning, body {body} not recognised. Only {bodies} are valid.")
+            raise ValueError(
+                f"Warning, body {body} not recognised. Only {bodies} are valid."
+            )
 
         # synth_heeq_pos is only valid for a SYNTHETIC observer.
         if synth_heeq_pos is not None and self.body != "SYNTHETIC":
@@ -71,10 +78,10 @@ class Observer:
         if self.body != "SYNTHETIC":
             # Get path to ephemeris file and open
             dirs = _setup_dirs_()
-            ephem = h5py.File(dirs['ephemeris'], 'r')
+            ephem = h5py.File(dirs["ephemeris"], "r")
 
             # Now get observers coordinates
-            all_time = Time(ephem[self.body]['HEEQ']['time'], format='jd')
+            all_time = Time(ephem[self.body]["HEEQ"]["time"], format="jd")
 
             # STEREO-A and ACE have shorter lengths of ephemeris data. Check requested times
             # Check that all requested times fall within the span of the ephemeris.
@@ -89,11 +96,13 @@ class Observer:
             # Pad out the window to account for single values being passed.
             # Need at least 2 extra vals either side for interplation to be robust.
             if self.body in craft:
-                dt = TimeDelta(8 * 60 * 60, format='sec')  # craft ephem is 4 hourly
+                dt = TimeDelta(8 * 60 * 60, format="sec")  # craft ephem is 4 hourly
             elif self.body in planets:
-                dt = TimeDelta(24 * 60 * 60, format='sec')  # planet ephem is 12 hourly
+                dt = TimeDelta(24 * 60 * 60, format="sec")  # planet ephem is 12 hourly
 
-            id_epoch = (all_time >= (times.min() - dt)) & (all_time <= (times.max() + dt))
+            id_epoch = (all_time >= (times.min() - dt)) & (
+                all_time <= (times.max() + dt)
+            )
             epoch_time = all_time[id_epoch]
 
             self.time = times
@@ -111,58 +120,75 @@ class Observer:
                 self.lat_c = np.ones(len(self.time)) * np.nan
 
             else:
-                r = ephem[self.body]['HEEQ']['radius'][id_epoch]
-                self.r = np.interp(times.jd, epoch_time.jd, r, left=np.nan, right=np.nan)
+                r = ephem[self.body]["HEEQ"]["radius"][id_epoch]
+                self.r = np.interp(
+                    times.jd, epoch_time.jd, r, left=np.nan, right=np.nan
+                )
                 self.r = (self.r * u.km).to(u.solRad)
 
-                lon = np.deg2rad(ephem[self.body]['HEEQ']['longitude'][id_epoch])
+                lon = np.deg2rad(ephem[self.body]["HEEQ"]["longitude"][id_epoch])
                 lon = np.unwrap(lon)
-                self.lon = np.interp(times.jd, epoch_time.jd, lon, left=np.nan, right=np.nan)
+                self.lon = np.interp(
+                    times.jd, epoch_time.jd, lon, left=np.nan, right=np.nan
+                )
                 self.lon = zerototwopi(self.lon)
                 self.lon = self.lon * u.rad
 
-                lat = np.deg2rad(ephem[self.body]['HEEQ']['latitude'][id_epoch])
-                self.lat = np.interp(times.jd, epoch_time.jd, lat, left=np.nan, right=np.nan)
+                lat = np.deg2rad(ephem[self.body]["HEEQ"]["latitude"][id_epoch])
+                self.lat = np.interp(
+                    times.jd, epoch_time.jd, lat, left=np.nan, right=np.nan
+                )
                 self.lat = self.lat * u.rad
 
-                r = ephem[self.body]['HAE']['radius'][id_epoch]
-                self.r_hae = np.interp(times.jd, epoch_time.jd, r, left=np.nan, right=np.nan)
+                r = ephem[self.body]["HAE"]["radius"][id_epoch]
+                self.r_hae = np.interp(
+                    times.jd, epoch_time.jd, r, left=np.nan, right=np.nan
+                )
                 self.r_hae = (self.r_hae * u.km).to(u.solRad)
 
-                lon = np.deg2rad(ephem[self.body]['HAE']['longitude'][id_epoch])
+                lon = np.deg2rad(ephem[self.body]["HAE"]["longitude"][id_epoch])
                 lon = np.unwrap(lon)
-                self.lon_hae = np.interp(times.jd, epoch_time.jd, lon, left=np.nan, right=np.nan)
+                self.lon_hae = np.interp(
+                    times.jd, epoch_time.jd, lon, left=np.nan, right=np.nan
+                )
                 self.lon_hae = zerototwopi(self.lon_hae)
                 self.lon_hae = self.lon_hae * u.rad
 
-                lat = np.deg2rad(ephem[self.body]['HAE']['latitude'][id_epoch])
-                self.lat_hae = np.interp(times.jd, epoch_time.jd, lat, left=np.nan, right=np.nan)
+                lat = np.deg2rad(ephem[self.body]["HAE"]["latitude"][id_epoch])
+                self.lat_hae = np.interp(
+                    times.jd, epoch_time.jd, lat, left=np.nan, right=np.nan
+                )
                 self.lat_hae = self.lat_hae * u.rad
 
-                r = ephem[self.body]['CARR']['radius'][id_epoch]
-                self.r_c = np.interp(times.jd, epoch_time.jd, r, left=np.nan, right=np.nan)
+                r = ephem[self.body]["CARR"]["radius"][id_epoch]
+                self.r_c = np.interp(
+                    times.jd, epoch_time.jd, r, left=np.nan, right=np.nan
+                )
                 self.r_c = (self.r_c * u.km).to(u.solRad)
 
-                lon = np.deg2rad(ephem[self.body]['CARR']['longitude'][id_epoch])
+                lon = np.deg2rad(ephem[self.body]["CARR"]["longitude"][id_epoch])
                 lon = np.unwrap(lon)
-                self.lon_c = np.interp(times.jd, epoch_time.jd, lon, left=np.nan, right=np.nan)
+                self.lon_c = np.interp(
+                    times.jd, epoch_time.jd, lon, left=np.nan, right=np.nan
+                )
                 self.lon_c = zerototwopi(self.lon_c)
                 self.lon_c = self.lon_c * u.rad
 
-                lat = np.deg2rad(ephem[self.body]['CARR']['latitude'][id_epoch])
-                self.lat_c = np.interp(times.jd, epoch_time.jd, lat, left=np.nan, right=np.nan)
+                lat = np.deg2rad(ephem[self.body]["CARR"]["latitude"][id_epoch])
+                self.lat_c = np.interp(
+                    times.jd, epoch_time.jd, lat, left=np.nan, right=np.nan
+                )
                 self.lat_c = self.lat_c * u.rad
 
             ephem.close()
         else:
-
             # Validate synth_heeq_pos structure and types for a SYNTHETIC observer
             if not isinstance(synth_heeq_pos, dict):
                 raise TypeError(
                     "synth_heeq_pos must be a dictionary with keys 'time', 'r', 'lon', and 'lat'."
                 )
 
-            required_keys = {'time', 'r', 'lon', 'lat'}
+            required_keys = {"time", "r", "lon", "lat"}
             missing_keys = required_keys - set(synth_heeq_pos.keys())
             if missing_keys:
                 raise KeyError(
@@ -171,26 +197,26 @@ class Observer:
                 )
 
             # 'time' must be an astropy Time object
-            if not isinstance(synth_heeq_pos['time'], Time):
+            if not isinstance(synth_heeq_pos["time"], Time):
                 raise TypeError(
                     "synth_heeq_pos['time'] must be an astropy Time object,"
                     f" not {type(synth_heeq_pos['time']).__name__}."
                 )
 
             # 'r' must be an astropy Quantity with length units (distance)
-            if not isinstance(synth_heeq_pos['r'], u.Quantity):
+            if not isinstance(synth_heeq_pos["r"], u.Quantity):
                 raise TypeError(
                     "synth_heeq_pos['r'] must be an astropy Quantity with length units,"
                     f" not {type(synth_heeq_pos['r']).__name__}."
                 )
-            if not synth_heeq_pos['r'].unit.is_equivalent(u.km):
+            if not synth_heeq_pos["r"].unit.is_equivalent(u.km):
                 raise u.UnitsError(
                     "synth_heeq_pos['r'] must have length units (e.g. km, solRad, au),"
                     f" got units of '{synth_heeq_pos['r'].unit}'."
                 )
 
             # 'lon' and 'lat' must be astropy Quantities with angular units
-            for angle_key in ('lon', 'lat'):
+            for angle_key in ("lon", "lat"):
                 if not isinstance(synth_heeq_pos[angle_key], u.Quantity):
                     raise TypeError(
                         f"synth_heeq_pos['{angle_key}'] must be an astropy Quantity with"
@@ -204,8 +230,8 @@ class Observer:
 
             # All four arrays must be the same length, otherwise the coordinate
             # construction and interpolation will fail or silently misalign.
-            n_time = np.size(synth_heeq_pos['time'])
-            for key in ('r', 'lon', 'lat'):
+            n_time = np.size(synth_heeq_pos["time"])
+            for key in ("r", "lon", "lat"):
                 if np.size(synth_heeq_pos[key]) != n_time:
                     raise ValueError(
                         f"synth_heeq_pos['{key}'] has length {np.size(synth_heeq_pos[key])},"
@@ -222,63 +248,91 @@ class Observer:
 
             # Ensure model times are within the span of the synth_heeq_pos times, as otherwise
             # interpolation will give incorrect results.
-            time_check = (self.time.jd[0] >= synth_heeq_pos['time'].jd[0]) & (
-                        self.time.jd[-1] <=
-                        synth_heeq_pos['time'].jd[-1])
+            time_check = (self.time.jd[0] >= synth_heeq_pos["time"].jd[0]) & (
+                self.time.jd[-1] <= synth_heeq_pos["time"].jd[-1]
+            )
 
             if not time_check:
                 raise ValueError(
                     "The model times are not within the span of the synth_heeq_pos times."
                     "A reliable Observer instance cannot be created for the specified synthetic "
-                    "observer.")
+                    "observer."
+                )
 
             # Helper: interpolate an angle (radians) onto self.time, unwrapping first
             # so that wrap-arounds at 0/2pi don't create spurious jumps, then folding
             # the result back into [0, 2pi). This mirrors the real-observer branch.
             def _interp_angle(src_jd, angle_rad):
                 unwrapped = np.unwrap(angle_rad)
-                out = np.interp(self.time.jd, src_jd, unwrapped, left=np.nan, right=np.nan)
+                out = np.interp(
+                    self.time.jd, src_jd, unwrapped, left=np.nan, right=np.nan
+                )
                 return zerototwopi(out) * u.rad
 
             # Do coordinate transforms on uninterpolated data as more robust/accurate.
-            heeq = coords.HeliographicStonyhurst(synth_heeq_pos['lon'],
-                                                 synth_heeq_pos['lat'],
-                                                 synth_heeq_pos['r'],
-                                                 obstime=synth_heeq_pos['time'])
+            heeq = coords.HeliographicStonyhurst(
+                synth_heeq_pos["lon"],
+                synth_heeq_pos["lat"],
+                synth_heeq_pos["r"],
+                obstime=synth_heeq_pos["time"],
+            )
 
-            self.r = np.interp(self.time.jd, heeq.obstime.jd, heeq.radius.to(u.solRad).value,
-                               left=np.nan, right=np.nan)
+            self.r = np.interp(
+                self.time.jd,
+                heeq.obstime.jd,
+                heeq.radius.to(u.solRad).value,
+                left=np.nan,
+                right=np.nan,
+            )
             self.r = self.r * u.solRad
 
             self.lon = _interp_angle(heeq.obstime.jd, heeq.lon.to(u.rad).value)
 
             # Latitude is bounded to [-pi/2, pi/2] and never wraps, so interpolate directly.
-            self.lat = np.interp(self.time.jd, heeq.obstime.jd, heeq.lat.to(u.rad).value,
-                                 left=np.nan, right=np.nan)
+            self.lat = np.interp(
+                self.time.jd,
+                heeq.obstime.jd,
+                heeq.lat.to(u.rad).value,
+                left=np.nan,
+                right=np.nan,
+            )
             self.lat = self.lat * u.rad
 
             carr = heeq.transform_to(coords.HeliographicCarrington(observer="self"))
-            self.r_c = np.interp(self.time.jd, carr.obstime.jd, carr.radius.to(u.solRad).value,
-                                 left=np.nan, right=np.nan)
+            self.r_c = np.interp(
+                self.time.jd,
+                carr.obstime.jd,
+                carr.radius.to(u.solRad).value,
+                left=np.nan,
+                right=np.nan,
+            )
             self.r_c = self.r_c * u.solRad
 
             self.lon_c = _interp_angle(carr.obstime.jd, carr.lon.to(u.rad).value)
 
-            self.lat_c = np.interp(self.time.jd, carr.obstime.jd, carr.lat.to(u.rad).value)
+            self.lat_c = np.interp(
+                self.time.jd, carr.obstime.jd, carr.lat.to(u.rad).value
+            )
             self.lat_c = self.lat_c * u.rad
 
-            hae = heeq.transform_to(acoords.HeliocentricMeanEcliptic(equinox='J2000',
-                                                                     obstime=heeq.obstime))
-            self.r_hae = np.interp(self.time.jd, heeq.obstime.jd, hae.distance.to(u.solRad).value,
-                                   left=np.nan, right=np.nan)
+            hae = heeq.transform_to(
+                acoords.HeliocentricMeanEcliptic(equinox="J2000", obstime=heeq.obstime)
+            )
+            self.r_hae = np.interp(
+                self.time.jd,
+                heeq.obstime.jd,
+                hae.distance.to(u.solRad).value,
+                left=np.nan,
+                right=np.nan,
+            )
             self.r_hae = self.r_hae * u.solRad
 
             self.lon_hae = _interp_angle(heeq.obstime.jd, hae.lon.to(u.rad).value)
 
-            self.lat_hae = np.interp(self.time.jd, heeq.obstime.jd, hae.lat.to(u.rad).value)
+            self.lat_hae = np.interp(
+                self.time.jd, heeq.obstime.jd, hae.lat.to(u.rad).value
+            )
             self.lat_hae = self.lat_hae * u.rad
-
-        return
 
 
 class ConeCME:
@@ -302,13 +356,23 @@ class ConeCME:
                 Cone CME for each model time step.
     """
 
-    def __init__(self, t_launch=0.0 * u.s, longitude=0.0 * u.deg, latitude=0.0 * u.deg,
-                 v=1000.0 * (u.km / u.s), width=30.0 * u.deg, thickness=0.0 * u.solRad,
-                 initial_height=21.5 * u.solRad, cme_expansion=False, cme_fixed_duration=True,
-                 fixed_duration=12 * 60 * 60 * u.s, cme_density=(600 / u.cm ** 3 * m_p).to(u.kg / u.m ** 3),
-                 cme_temperature=1e6 * u.K,
-                 profile_type='square', label=None):
-
+    def __init__(
+        self,
+        t_launch=0.0 * u.s,
+        longitude=0.0 * u.deg,
+        latitude=0.0 * u.deg,
+        v=1000.0 * v_unit,
+        width=30.0 * u.deg,
+        thickness=0.0 * u.solRad,
+        initial_height=21.5 * u.solRad,
+        cme_expansion=False,
+        cme_fixed_duration=True,
+        fixed_duration=12 * 60 * 60 * u.s,
+        cme_density=600 / u.cm**3 * m_p,
+        cme_temperature=1e6 * u.K,
+        profile_type="square",
+        label=None,
+    ):
         """
         Set up a Cone CME with specified parameters.
         Args:
@@ -332,48 +396,51 @@ class ConeCME:
         Returns:
             None
         """
- 
-        self.t_launch = t_launch  # Time of CME launch, after the start of the simulation
+
+        self.t_launch = t_launch
         lon = zerototwopi(longitude.to(u.rad).value) * u.rad
-        self.longitude = lon  # User-supplied Longitudinal launch direction of the CME
-        self.latitude = latitude.to(u.rad)  # Latitude launch direction of the CME
-        self.v = v.to(u.km / u.s)  # CME nose speed
-        self.width = width  # Angular width
-        self.initial_height = initial_height  # Initial CME height (should = SURF inner boundary)
-        self.radius = self.initial_height * np.tan(self.width / 2.0)  # Initial radius of CME
-        self.thickness = thickness  # Extra CME thickness
+        self.longitude = lon
+        self.latitude = latitude.to(u.rad)
+        self.v = v.to(v_unit)
+        self.width = width
+        self.initial_height = initial_height
+        self.radius = self.initial_height * np.tan(self.width / 2.0)
+        self.thickness = thickness
         self.coords = {}
-        self.frame = 'NA'
-        self.longitude_surf = -1 * u.rad  # SURF longitude, adjusted to sidereal frame if necessary
+        self.frame = "NA"
+        self.longitude_surf = -1 * u.rad
         self.cme_expansion = cme_expansion
         self.cme_fixed_duration = cme_fixed_duration
-        self.fixed_duration = fixed_duration
-        self.cme_density = cme_density   
-        self.cme_temperature = cme_temperature
-        
+        self.fixed_duration = fixed_duration.to(u.s)
+        self.cme_density = cme_density.to(u.kg / u.m**3)
+        self.cme_temperature = cme_temperature.to(u.K)
+
         # Validate and store profile type
-        if profile_type not in ['square', 'sinusoidal']:
-            raise ValueError(f"profile_type must be 'square' or 'sinusoidal', not '{profile_type}'")
-        self.profile_type = profile_type     
-          
+        if profile_type not in ["square", "sinusoidal"]:
+            raise ValueError(
+                f"profile_type must be 'square' or 'sinusoidal', not '{profile_type}'"
+            )
+        self.profile_type = profile_type
+
         if isinstance(label, str) | (label is None):
             self.label = label
         else:
-            raise ValueError(f'Label must be an instance of str or None, not {type(label)}')
+            raise ValueError(
+                f"Label must be an instance of str or None, not {type(label)}"
+            )
 
         self.__version__ = get_version()
-        return
 
     @property
     def cme_density(self):
         """CME mass density in kg/m³, assuming protons for number-density inputs."""
-        return self.__dict__['cme_density']
+        return self.__dict__["cme_density"]
 
     @cme_density.setter
     def cme_density(self, density):
-        if density.unit.is_equivalent(u.m ** -3):
+        if density.unit.is_equivalent(u.m**-3):
             density = density * m_p
-        self.__dict__['cme_density'] = density.to(u.kg / u.m ** 3)
+        self.__dict__["cme_density"] = density.to(rho_unit)
 
     def parameter_array(self, model):
         """
@@ -385,23 +452,25 @@ class ConeCME:
         cme_density = self.cme_density
         cme_temperature = self.cme_temperature
         # Numeric profile flags for the compiled boundary injector.
-        profile_flag = 1.0 if self.profile_type == 'sinusoidal' else 0.0
-        
-        cme_parameters = [self.t_launch.to('s').value, 
-                          self.longitude_surf.to('rad').value,
-                          self.latitude.to('rad').value,
-                          self.width.to('rad').value, 
-                          self.v.to(u.km / u.s).value,
-                          self.initial_height.to('km').value,
-                          self.radius.to('km').value, 
-                          self.thickness.to('km').value, 
-                          self.longitude.to('rad').value,
-                          self.cme_expansion,
-                          self.cme_fixed_duration,
-                          self.fixed_duration.to('s').value,
-                          cme_density.to(u.kg / u.m ** 3).value,
-                          cme_temperature.to(u.K).value,
-                          profile_flag]
+        profile_flag = 1.0 if self.profile_type == "sinusoidal" else 0.0
+
+        cme_parameters = [
+            self.t_launch.to("s").value,
+            self.longitude_surf.to("rad").value,
+            self.latitude.to("rad").value,
+            self.width.to("rad").value,
+            self.v.to(v_unit).value,
+            self.initial_height.to("km").value,
+            self.radius.to("km").value,
+            self.thickness.to("km").value,
+            self.longitude.to("rad").value,
+            self.cme_expansion,
+            self.cme_fixed_duration,
+            self.fixed_duration.to("s").value,
+            cme_density.to(rho_unit).value,
+            cme_temperature.to(u.K).value,
+            profile_flag,
+        ]
         return cme_parameters
 
     def _track_(self, model, cme_id):
@@ -441,8 +510,13 @@ class ConeCME:
             has_cme = np.any(np.isfinite(tracked_r), axis=1)
 
             def boundary(j):
-                return (np.array([1.0, 0.0]), tracked_lons.value.copy(), tracked_r[j].copy(),
-                        tracked_v[j].copy())
+                return (
+                    np.array([1.0, 0.0]),
+                    tracked_lons.value.copy(),
+                    tracked_r[j].copy(),
+                    tracked_v[j].copy(),
+                )
+
             lon_unit = tracked_lons.unit
         else:
             # Center longitudes on the CME, between -pi and pi
@@ -471,33 +545,38 @@ class ConeCME:
             def boundary(j):
                 # Only keep good values
                 gf, gb = good_front[j], good_back[j]
-                front_id = np.hstack([np.ones(np.count_nonzero(gf)),
-                                      np.zeros(np.count_nonzero(gb))])
-                return (front_id,
-                        np.hstack([lon_front[gf], lon_back[gb]]),
-                        np.hstack([r_front_out[j, gf], r_back_out[j, gb]]),
-                        np.hstack([v_front[j, gf], v_back[j, gb]]))
+                front_id = np.hstack(
+                    [np.ones(np.count_nonzero(gf)), np.zeros(np.count_nonzero(gb))]
+                )
+                return (
+                    front_id,
+                    np.hstack([lon_front[gf], lon_back[gb]]),
+                    np.hstack([r_front_out[j, gf], r_back_out[j, gb]]),
+                    np.hstack([v_front[j, gf], v_back[j, gb]]),
+                )
 
         # Save out coords to the coords dict at each time step. Units are made once here, as
         # composing a unit such as km/s is slow.
-        kms = u.km / u.s
         self.coords = {}
         for j, model_time in enumerate(model.time_out):
             if has_cme[j]:
                 front_id, lons, cme_r, cme_v = boundary(j)
-                entry = {'front_id': front_id << u.dimensionless_unscaled,
-                         'lon': lons << lon_unit,
-                         'r': cme_r << r_unit,
-                         'lat': model.latitude.copy(),
-                         'v': cme_v << kms}
+                entry = {
+                    "front_id": front_id << u.dimensionless_unscaled,
+                    "lon": lons << lon_unit,
+                    "r": cme_r << r_unit,
+                    "lat": model.latitude.copy(),
+                    "v": cme_v << v_unit,
+                }
             else:
-                entry = {'front_id': np.array([]) << u.dimensionless_unscaled,
-                         'lon': np.array([]) << model.lon.unit,
-                         'r': np.array([]) << model.r.unit,
-                         'lat': np.array([]) << model.latitude.unit,
-                         'v': np.array([]) << model.v_grid.unit}
-            self.coords[j] = {'time': times[j], 'model_time': model_time, **entry}
-        return
+                entry = {
+                    "front_id": empty_array << u.dimensionless_unscaled,
+                    "lon": empty_array << model.lon.unit,
+                    "r": empty_array << model.r.unit,
+                    "lat": empty_array << model.latitude.unit,
+                    "v": empty_array << model.v_grid.unit,
+                }
+            self.coords[j] = {"time": times[j], "model_time": model_time, **entry}
 
     def compute_arrival_at_body(self, body_name):
         """
@@ -513,7 +592,7 @@ class ConeCME:
         """
 
         # Get body ephemeris
-        times = Time([coord['time'] for i, coord in self.coords.items()])
+        times = Time([coord["time"] for i, coord in self.coords.items()])
         body = Observer(body_name, times)
         arrival_stats = self.compute_arrival_at_location(body.lon, body.r)
 
@@ -533,30 +612,34 @@ class ConeCME:
                             t_arrive, t_transit, lon, r and v.
         """
         if not isinstance(longitude, u.Quantity):
-            raise TypeError('longitude must be Quantity')
+            raise TypeError("longitude must be Quantity")
 
         if not isinstance(radius, u.Quantity):
-            raise TypeError('radius must be Quantity')
+            raise TypeError("radius must be Quantity")
 
         # Get body ephemeris
-        times = Time([coord['time'] for i, coord in self.coords.items()])
+        times = Time([coord["time"] for i, coord in self.coords.items()])
 
         # Each of longitude and radius is a single value or has one value per time step
-        for name, value in (('longitude', longitude), ('radius', radius)):
+        for name, value in (("longitude", longitude), ("radius", radius)):
             if value.size not in (1, times.size):
-                raise ValueError(f'{name} must be a single value or an array with one value per '
-                                 f'time step ({times.size}), not {value.size} values')
+                raise ValueError(
+                    f"{name} must be a single value or an array with one value per "
+                    f"time step ({times.size}), not {value.size} values"
+                )
         arrive_lon = np.ones(times.size) * np.ravel(longitude)
         arrive_rad = np.ones(times.size) * np.ravel(radius)
 
         # Correct longitudes if in sidereal frame
-        if self.frame == 'sidereal':
-            earth = Observer('EARTH', times)
+        if self.frame == "sidereal":
+            earth = Observer("EARTH", times)
             delta_lon = earth.lon_hae - earth.lon_hae[0]
             arrive_lon = zerototwopi(arrive_lon + delta_lon)
 
         # Center longitudes on CME nose, between -180:180
-        arrive_lon = zerototwopi(arrive_lon - self.longitude + np.pi * u.rad) - np.pi * u.rad
+        arrive_lon = (
+            zerototwopi(arrive_lon - self.longitude + np.pi * u.rad) - np.pi * u.rad
+        )
 
         hit = False
         t_front = []
@@ -564,29 +647,31 @@ class ConeCME:
         v_front = []
         # Loop through coords at each timestep
         for i, coord in self.coords.items():
-
-            if len(coord['r']) == 0:
+            if len(coord["r"]) == 0:
                 continue
 
             # Get lon and radial coords of the CME front only.
-            r_cme = coord['r']
-            v_cme = coord['v']
-            lon_cme = coord['lon']
-            front_id = coord['front_id'] == 1.0
+            r_cme = coord["r"]
+            v_cme = coord["v"]
+            lon_cme = coord["lon"]
+            front_id = coord["front_id"] == 1.0
             r_cme = r_cme[front_id]
             v_cme = v_cme[front_id]
             lon_cme = lon_cme[front_id] - self.longitude
 
             # If there are any CME front coords, then work out pos.
             if np.any(front_id):
-
                 # Handle case for SURF run on multiple longitudes first
                 if len(lon_cme) > 1:
                     # Lookup cme front radial coord along body longitude
-                    r_interp = np.interp(arrive_lon[i], lon_cme, r_cme, left=np.nan, right=np.nan)
-                    v_interp = np.interp(arrive_lon[i], lon_cme, v_cme, left=np.nan, right=np.nan)
+                    r_interp = np.interp(
+                        arrive_lon[i], lon_cme, r_cme, left=np.nan, right=np.nan
+                    )
+                    v_interp = np.interp(
+                        arrive_lon[i], lon_cme, v_cme, left=np.nan, right=np.nan
+                    )
                     if np.isfinite(r_interp):
-                        t_front.append(coord['time'].jd)
+                        t_front.append(coord["time"].jd)
                         r_front.append(r_interp)
                         v_front.append(v_interp.value)
                     else:
@@ -598,7 +683,7 @@ class ConeCME:
 
                     # If body and cme within 1.5 deg of each other, assume close enough for hit.
                     if np.isclose(arrive_lon[i], lon_cme, atol=1.5 * u.deg):
-                        t_front.append(coord['time'].jd)
+                        t_front.append(coord["time"].jd)
                         r_front.append(r_cme[0])
                         v_front.append(v_cme[0].value)
                     else:
@@ -615,10 +700,10 @@ class ConeCME:
                     # from radial coords before and after body radius
                     t_arrive = np.interp(arrive_rad[i], r_front, t_front)
                     t_transit = (t_arrive - t_front[0]) * u.day
-                    t_arrive = Time(t_arrive, format='jd')
+                    t_arrive = Time(t_arrive, format="jd")
 
                     v_arrive = np.interp(arrive_rad[i], r_front, v_front)
-                    hit_v = v_arrive * (u.km / u.s)
+                    hit_v = v_arrive * v_unit
                     break
 
         if not hit:
@@ -626,14 +711,21 @@ class ConeCME:
             # Use a masked Time for a non-arrival.  The previous year-zero
             # sentinel triggered ERFA "dubious year" warnings whenever a CME
             # missed the requested body/location.
-            t_arrive = Time(np.ma.array(0.0, mask=True), format='jd')
+            t_arrive = Time(np.ma.array(0.0, mask=True), format="jd")
             t_transit = np.nan * u.day
             hit_lon = np.nan * u.deg
             hit_rad = np.nan * u.solRad
-            hit_v = np.nan * (u.km / u.s)
+            hit_v = np.nan * v_unit
 
-        arrival_stats = {'hit': hit, 'hit_id': hit_id, 't_arrive': t_arrive, 't_transit': t_transit,
-                         'lon': hit_lon, 'r': hit_rad, 'v': hit_v}
+        arrival_stats = {
+            "hit": hit,
+            "hit_id": hit_id,
+            "t_arrive": t_arrive,
+            "t_transit": t_transit,
+            "lon": hit_lon,
+            "r": hit_rad,
+            "v": hit_v,
+        }
 
         return arrival_stats
 
@@ -650,14 +742,14 @@ def _sample_trajectory(group, times, with_v=False):
                trajectory has no valid points.
         v_out: Particle speed at each output time, or None.
     """
-    valid = ~np.isnan(group['r'])
+    valid = ~np.isnan(group["r"])
     if not np.any(valid):
         return None, None
-    t_valid = group['t'][valid]
-    r_out = np.interp(times, t_valid, group['r'][valid], left=np.nan, right=np.nan)
+    t_valid = group["t"][valid]
+    r_out = np.interp(times, t_valid, group["r"][valid], left=np.nan, right=np.nan)
     v_out = None
     if with_v:
-        v_out = np.interp(times, t_valid, group['v'][valid], left=np.nan, right=np.nan)
+        v_out = np.interp(times, t_valid, group["v"][valid], left=np.nan, right=np.nan)
     return r_out, v_out
 
 
@@ -667,9 +759,9 @@ class SURF:
 
     Users must specify the solar wind speed boundary condition through the v_boundary keyword
     argument. Failure to do so defaults to a 400 km/s boundary.
-    
+
     Model coordinate system is HEEQ radius and longitude.
-    
+
     Attributes:
         cmes: A list of ConeCME instances used in the model solution.
         cr_num: If provided, this gives the Carrington rotation number of the selected period,
@@ -710,18 +802,38 @@ class SURF:
                 (in km/s).
     """
 
-    def __init__(self, v_boundary=np.nan * (u.km / u.s), b_boundary=np.nan,
-                 rho_boundary=np.nan, temp_boundary=np.nan,
-                 cr_num=np.nan, cr_lon_init=360.0 * u.deg,
-                 latitude=0 * u.deg, r_min=21.5 * u.solRad, r_max=240 * u.solRad,
-                 lon_out=np.nan * u.rad, lon_start=np.nan * u.rad, lon_stop=np.nan * u.rad,
-                 simtime=5.0 * u.day, dt_scale=1.0, frame='synodic',
-                 input_v_ts=np.nan * (u.km / u.s), input_b_ts=np.nan,
-                 input_rho_ts=np.nan * (u.kg / u.m ** 3), input_temp_ts=np.nan * u.K,
-                 input_iscme_ts=np.nan, input_t_ts=np.nan * u.s,
-                 track_cmes=True, solver='huxt', parallel=False,
-                 nlon=128, dr=1.5 * u.solRad, v_max=3000 * (u.km / u.s),
-                 gamma=1.5, spinup=True):
+    def __init__(
+        self,
+        v_boundary=np.nan * v_unit,
+        b_boundary=np.nan,
+        rho_boundary=np.nan,
+        temp_boundary=np.nan,
+        cr_num=np.nan,
+        cr_lon_init=360.0 * u.deg,
+        latitude=0 * u.deg,
+        r_min=21.5 * u.solRad,
+        r_max=240 * u.solRad,
+        lon_out=np.nan * u.rad,
+        lon_start=np.nan * u.rad,
+        lon_stop=np.nan * u.rad,
+        simtime=5.0 * u.day,
+        dt_scale=1.0,
+        frame="synodic",
+        input_v_ts=np.nan * v_unit,
+        input_b_ts=np.nan,
+        input_rho_ts=np.nan * (rho_unit),
+        input_temp_ts=np.nan * u.K,
+        input_iscme_ts=np.nan,
+        input_t_ts=np.nan * u.s,
+        track_cmes=True,
+        solver="huxt",
+        parallel=False,
+        nlon=128,
+        dr=1.5 * u.solRad,
+        v_max=3000 * v_unit,
+        gamma=1.5,
+        spinup=True,
+    ):
         """
         Initialise the SURF model instance.
         Args:
@@ -794,36 +906,38 @@ class SURF:
 
         # some constants and units
         constants = surf_constants()
-        self.twopi = constants['twopi']
-        self.daysec = constants['daysec']
-        self.kms = constants['kms']
-        self.alpha = constants['alpha']  # Scale parameter for SW accel. (incompressible)
-        self.r_accel = constants['r_accel']  # Spatial scale param for SW accel. (incompressible)
-        self.gamma = gamma  # Adiabatic index for compressible solver
+        self.twopi = constants["twopi"]
+        self.daysec = constants["daysec"]
+        self.kms = constants["kms"]
+        self.alpha = constants["alpha"]
+        self.r_accel = constants["r_accel"]
+        self.gamma = gamma
         self.__version__ = get_version()
-        
+
         # Validate and store solver choice
         validate_solver_name(solver)
         if solver == "huxt-pui":
             print("[OK] Gradual pick-up ion deceleration enabled from 1 AU")
         self.solver = solver
-        self.pui = solver.endswith('-pui')
-        
+        self.pui = solver.endswith("-pui")
+
         # Auto-determine compressible mode based on solver choice
-        compressible = solver in ('hydro', 'hydro-pui', 'hydro-pcm', 'hydro-pcm-pui')
-        
+        compressible = solver in ("hydro", "hydro-pui", "hydro-pcm", "hydro-pcm-pui")
+
         # Store parallel computation flag
         self.parallel = parallel
 
         # set the frame of reference. Synodic keeps ES line at 0 longitude.
         # sidereal means Earth moves to increasing longitude with time
-        if frame not in ['synodic', 'sidereal']:
+        if frame not in ["synodic", "sidereal"]:
             raise ValueError("frame must be either 'synodic' or 'sidereal'")
         self.frame = frame
-        if frame == 'synodic':
-            self.rotation_period = constants['synodic_period']  # Solar Synodic period from Earth.
-        elif frame == 'sidereal':
-            self.rotation_period = constants['sidereal_period']
+        if frame == "synodic":
+            self.rotation_period = constants[
+                "synodic_period"
+            ]  # Solar Synodic period from Earth.
+        elif frame == "sidereal":
+            self.rotation_period = constants["sidereal_period"]
 
         if not isinstance(nlon, (int, np.integer)) or nlon <= 0:
             raise ValueError("nlon must be a positive integer")
@@ -837,23 +951,27 @@ class SURF:
 
         # Extract paths of figure and data directories
         dirs = _setup_dirs_()
-        self._boundary_dir_ = dirs['boundary_conditions']
-        self._data_dir_ = dirs['SURF_data']
-        self._figure_dir_ = dirs['SURF_figures']
-        self._ephemeris_file = dirs['ephemeris']
+        self._boundary_dir_ = dirs["boundary_conditions"]
+        self._data_dir_ = dirs["SURF_data"]
+        self._figure_dir_ = dirs["SURF_figures"]
+        self._ephemeris_file = dirs["ephemeris"]
 
         # Setup radial coordinates - in solar radius
         self.r, self.dr, self.rrel, self.nr = radial_grid(
-            r_min=r_min, r_max=r_max, dr=dr)
+            r_min=r_min, r_max=r_max, dr=dr
+        )
 
         # Setup longitude coordinates - in radians.
         self.lon, self.dlon, self.nlon = longitude_grid(
-            lon_out=lon_out, lon_start=lon_start, lon_stop=lon_stop, nlon=self.nlon_full)
+            lon_out=lon_out, lon_start=lon_start, lon_stop=lon_stop, nlon=self.nlon_full
+        )
 
-        if (self.frame == 'sidereal') & (self.nlon == 1):
-            print("Warning: SURF configured for a 1-D run in the sidereal frame. "
-                  "This simulation will not work correctly with functions like "
-                  "surf_analysis.get_observer_time_series()")
+        if (self.frame == "sidereal") & (self.nlon == 1):
+            print(
+                "Warning: SURF configured for a 1-D run in the sidereal frame. "
+                "This simulation will not work correctly with functions like "
+                "surf_analysis.get_observer_time_series()"
+            )
 
         # Set up the latitude
         self.latitude = latitude.to(u.rad)
@@ -862,12 +980,12 @@ class SURF:
         # expected solar wind to cross the radial grid.
         self.dt_scale = dt_scale * u.dimensionless_unscaled
         if spinup:
-            buffertime = 1.05 * (self.rrel[-1] / surf_constants()['v_min']).to(u.day)
+            buffertime = 1.05 * (self.rrel[-1] / surf_constants()["v_min"]).to(u.day)
         else:
             buffertime = 0 * u.day
         self._set_time_grid(simtime=simtime, buffertime=buffertime)
 
-        # Establish the Carrington (time stationary) speed boundary condition 
+        # Establish the Carrington (time stationary) speed boundary condition
         if np.all(np.isnan(v_boundary)):
             print("Warning: No V boundary conditions supplied. Using default")
             self.v_boundary = 400 * np.ones(self.nlon_full) * self.kms
@@ -876,8 +994,10 @@ class SURF:
         elif not np.all(np.isnan(v_boundary)):
             # check that the implicit time step from vlong is not comparable to the SURF timestep
             if v_boundary.size >= 4600:
-                raise ValueError("v_boundary size suggests implicit time step will be "
-                                 "incompatable to SURF timestep")
+                raise ValueError(
+                    "v_boundary size suggests implicit time step will be "
+                    "incompatable to SURF timestep"
+                )
 
             self.v_boundary = v_boundary.to(self.kms)
             if np.any(self.v_boundary > self.v_max):
@@ -886,8 +1006,9 @@ class SURF:
             # generate the long grid for this v profile
             nv = len(v_boundary)
             dlon = 2 * np.pi / nv
-            self.v_boundary_lons = np.arange(dlon / 2, 2 * np.pi - dlon / 2 + dlon / 10,
-                                             dlon) * u.rad
+            self.v_boundary_lons = (
+                np.arange(dlon / 2, 2 * np.pi - dlon / 2 + dlon / 10, dlon) * u.rad
+            )
 
         # Keep a protected version that isn't processed for use in saving/loading model runs
         self._v_boundary_init_ = self.v_boundary.copy()
@@ -899,8 +1020,10 @@ class SURF:
         elif not np.all(np.isnan(b_boundary)):
             # check that the implicit time step from vlong is not comparable to the SURF timestep
             if b_boundary.size >= 4600:
-                raise ValueError("b_boundary size suggests implicit time step will be "
-                                 "incompatable to SURF timestep")
+                raise ValueError(
+                    "b_boundary size suggests implicit time step will be "
+                    "incompatable to SURF timestep"
+                )
 
             self.b_boundary = b_boundary
             self.track_b = True
@@ -909,35 +1032,41 @@ class SURF:
             # generate the long grid for this b profile
             nb = len(b_boundary)
             dlon = 2 * np.pi / nb
-            self.b_boundary_lons = np.arange(dlon / 2, 2 * np.pi - dlon / 2 + dlon / 10,
-                                             dlon) * u.rad
+            self.b_boundary_lons = (
+                np.arange(dlon / 2, 2 * np.pi - dlon / 2 + dlon / 10, dlon) * u.rad
+            )
 
         # Handle rho and temp boundaries for compressible solver (rotatation done after cr_lon_init
         # is set)
         if compressible:
             if np.all(np.isnan(rho_boundary)):
-                # Calculate density using empirical velocity-density relation derived from 
+                # Calculate density using empirical velocity-density relation derived from
                 # OMNI data mapped via Parker nozzle solution
                 v_kms = self.v_boundary.to(self.kms).value
                 r_inner = r_min.to(u.solRad).value
-                n_sw, _ = get_density_temperature_from_velocity(v_kms, r_inner, gamma=self.gamma)
-                
+                n_sw, _ = get_density_temperature_from_velocity(
+                    v_kms, r_inner, gamma=self.gamma
+                )
+
                 # Convert density from cm^-3 to kg/m^3
                 # n [cm^-3] * m_p [kg] * 1e6 [cm^3/m^3] = rho [kg/m^3]
                 m_p = 1.67262192e-27  # proton mass in kg
-                self.rho_boundary = n_sw * m_p * 1e6 * (u.kg / u.m ** 3)
+                self.rho_boundary = n_sw * m_p * 1e6 * (rho_unit)
                 self.rho_boundary_lons = self.v_boundary_lons
             elif not np.all(np.isnan(rho_boundary)):
                 if rho_boundary.size >= 4600:
-                    raise ValueError("rho_boundary size suggests implicit time step will be "
-                                     "incompatable to SURF timestep")
+                    raise ValueError(
+                        "rho_boundary size suggests implicit time step will be "
+                        "incompatable to SURF timestep"
+                    )
 
                 self.rho_boundary = rho_boundary
                 self._rho_boundary_init_ = self.rho_boundary.copy()
                 nrho = len(rho_boundary)
                 dlon = 2 * np.pi / nrho
-                self.rho_boundary_lons = np.arange(dlon / 2, 2 * np.pi - dlon / 2 + dlon / 10,
-                                                   dlon) * u.rad
+                self.rho_boundary_lons = (
+                    np.arange(dlon / 2, 2 * np.pi - dlon / 2 + dlon / 10, dlon) * u.rad
+                )
 
             if np.all(np.isnan(temp_boundary)):
                 # Calculate temperature using empirical velocity-temperature relation
@@ -945,50 +1074,63 @@ class SURF:
                 v_kms = self.v_boundary.to(self.kms).value
                 r_inner = self.r[0].to(u.solRad).value
                 _, temp_from_velocity = get_density_temperature_from_velocity(
-                    v_kms, r_inner, gamma=self.gamma)
+                    v_kms, r_inner, gamma=self.gamma
+                )
                 self.temp_boundary = temp_from_velocity * u.K
                 self.temp_boundary_lons = self.v_boundary_lons
             elif not np.all(np.isnan(temp_boundary)):
                 if temp_boundary.size >= 4600:
-                    raise ValueError("temp_boundary size suggests implicit time step will be "
-                                     "incompatable to SURF timestep")
+                    raise ValueError(
+                        "temp_boundary size suggests implicit time step will be "
+                        "incompatable to SURF timestep"
+                    )
 
                 self.temp_boundary = temp_boundary
                 self._temp_boundary_init_ = self.temp_boundary.copy()
                 ntemp = len(temp_boundary)
                 dlon = 2 * np.pi / ntemp
-                self.temp_boundary_lons = np.arange(dlon / 2, 2 * np.pi - dlon / 2 + dlon / 10,
-                                                    dlon) * u.rad
+                self.temp_boundary_lons = (
+                    np.arange(dlon / 2, 2 * np.pi - dlon / 2 + dlon / 10, dlon) * u.rad
+                )
 
         # add a flag for tracking streaklines
         self.track_streak = False
 
         # Determine CR number, used for spacecraft/planetary positions
         if np.isnan(cr_num):
-            print('No initiation time specified. Defaulting to start of CR2000, 20/2/2003')
+            print(
+                "No initiation time specified. Defaulting to start of CR2000, 20/2/2003"
+            )
             self.cr_num = 2000 * u.dimensionless_unscaled
             cr_lon_init = 0 * u.rad
         else:
             self.cr_num = cr_num * u.dimensionless_unscaled
 
         # Check cr_lon_init, make sure in 0-2pi range.
-        self.cr_lon_init = cr_lon_init.to('rad')
+        self.cr_lon_init = cr_lon_init.to("rad")
         if (self.cr_lon_init < 0.0 * u.rad) | (self.cr_lon_init > self.twopi * u.rad):
-            print(f"Warning: cr_lon_init={self.cr_lon_init}, outside expected range. Rectifying to"
-                  f"0-2pi.")
+            print(
+                f"Warning: cr_lon_init={self.cr_lon_init}, outside expected range. Rectifying to"
+                f"0-2pi."
+            )
             self.cr_lon_init = zerototwopi(self.cr_lon_init.value) * u.rad
 
-            # Compute model UTC initalisation time
-        cr_frac = self.cr_num.value + ((self.twopi - self.cr_lon_init.value) / self.twopi)
+        # Compute model UTC initalisation time
+        cr_frac = self.cr_num.value + (
+            (self.twopi - self.cr_lon_init.value) / self.twopi
+        )
         self.time_init = coords.sun.carrington_rotation_time(cr_frac)
 
         # Rotate the boundary conditions as required by cr_lon_init.
         self.v_boundary = self._rotate_boundary(self.v_boundary, self.v_boundary_lons)
         self.b_boundary = self._rotate_boundary(self.b_boundary, self.b_boundary_lons)
         if compressible:
-            self.rho_boundary = self._rotate_boundary(self.rho_boundary, self.rho_boundary_lons)
-            self.temp_boundary = self._rotate_boundary(self.temp_boundary,
-                                                       self.temp_boundary_lons)
+            self.rho_boundary = self._rotate_boundary(
+                self.rho_boundary, self.rho_boundary_lons
+            )
+            self.temp_boundary = self._rotate_boundary(
+                self.temp_boundary, self.temp_boundary_lons
+            )
 
         # Preallocate space for the solar wind fields for the cme and ambient solution.
         # Use Fortran order (column-major) for better cache efficiency during solve:
@@ -999,40 +1141,42 @@ class SURF:
         # one. Indexing is unaffected; only the memory layout differs.
         self.v_grid = self._zeros_grid(self.kms)
         if self.track_b:
-            self.b_grid = np.zeros((self.nt_out, self.nr, self.nlon), order='F')
+            self.b_grid = np.zeros((self.nt_out, self.nr, self.nlon), order="F")
 
-            # Mesh the spatial coordinates.
+        # Mesh the spatial coordinates.
         self.lon_grid, self.r_grid = np.meshgrid(self.lon, self.r)
 
         # Empty list for storing ConeCME objects
         self.cmes = []
 
-        self.track_cmes = track_cmes  # If true, cmes are tracked, which costs a extra compute
-        self.compressible = compressible  # If true, use compressible solver
-        
+        self.track_cmes = track_cmes
+        self.compressible = compressible
+
         # Initialize density and temperature grids for compressible solver
         if self.compressible:
             # Use Fortran order for cache-efficient memory access during solve
-            self.rho_grid = self._zeros_grid(u.kg / u.m ** 3)
+            self.rho_grid = self._zeros_grid(rho_unit)
             self.temp_grid = self._zeros_grid(u.K)
             # Note: Grids are initialized to zero here and will be populated during solve()
-
-            # Compute typical solar wind values at the inner boundary for use in 
+            # Compute typical solar wind values at the inner boundary for use in
             # setting default CME values. Map typical 1 AU values to the model inner boundary
             # using Parker nozzle relations.
             const_1au = surf_constants()
             r_1au = 215 * u.solRad
             self.v_sw_inner, self.n_sw_inner, self.T_sw_inner = map_properties_parker(
-                const_1au['v_sw_1au'], r_1au, self.r[0], 
-                const_1au['n_sw_1au'], const_1au['T_sw_1au'], 
-                gamma=self.gamma
+                const_1au["v_sw_1au"],
+                r_1au,
+                self.r[0],
+                const_1au["n_sw_1au"],
+                const_1au["T_sw_1au"],
+                gamma=self.gamma,
             )
             self.T_sw_inner = self.T_sw_inner * u.K
             # Convert number density to mass density
             m_p = 1.67262192e-27  # proton mass in kg
-            self.rho_sw_inner = self.n_sw_inner.to(u.cm ** -3).value * m_p * 1e6 * (u.kg / u.m ** 3)
-            
-
+            self.rho_sw_inner = (
+                self.n_sw_inner.to(u.cm**-3).value * m_p * 1e6 * rho_unit
+            )
 
         # Numpy array of model parameters for parsing to external functions that use numba
         self.model_params = self._model_params()
@@ -1042,18 +1186,18 @@ class SURF:
         self.input_b_ts_flag = False
         self.input_iscme_ts = np.nan
         self.input_iscme_ts_flag = False
-        self.input_v_ts = np.nan * (u.km / u.s)
+        self.input_v_ts = np.nan * v_unit
         self.input_v_ts_flag = False
-        self.input_rho_ts = np.nan * (u.kg / u.m ** 3)
+        self.input_rho_ts = np.nan * rho_unit
         self.input_rho_ts_flag = False
         self.input_temp_ts = np.nan * u.K
         self.input_temp_ts_flag = False
         if not np.all(np.isnan(input_v_ts)):
-
             # find the required longitudes
             full_lon_grid, dlon, nlon = longitude_grid(nlon=self.nlon_full)
-            _, _, y_ind = np.intersect1d(self.lon.value, full_lon_grid.value,
-                                         return_indices=True)
+            _, _, y_ind = np.intersect1d(
+                self.lon.value, full_lon_grid.value, return_indices=True
+            )
 
             self.input_v_ts = input_v_ts[:, y_ind]
             if np.any(self.input_v_ts > self.v_max):
@@ -1095,15 +1239,15 @@ class SURF:
             elif compressible:
                 # Create default temperature values based on V, same as for 1D case
                 # Calculate temperature using empirical velocity-temperature relation
-                v_kms = self.input_v_ts.to((u.km / u.s)).value
+                v_kms = self.input_v_ts.to(v_unit).value
                 r_inner = self.r[0].to(u.solRad).value
                 _, temp_from_velocity = get_density_temperature_from_velocity(
-                    v_kms, r_inner, gamma=self.gamma)
+                    v_kms, r_inner, gamma=self.gamma
+                )
                 self.input_temp_ts = temp_from_velocity * u.K
                 self.input_temp_ts_flag = True
 
         self._check_spinup()
-        return
 
     def _rotate_boundary(self, values, lons):
         """
@@ -1116,7 +1260,9 @@ class SURF:
         """
         lon_shifted = zerototwopi((lons - self.cr_lon_init).value)
         id_sort = np.argsort(lon_shifted)
-        return np.interp(lons.value, lon_shifted[id_sort], values[id_sort], period=self.twopi)
+        return np.interp(
+            lons.value, lon_shifted[id_sort], values[id_sort], period=self.twopi
+        )
 
     def _model_params(self):
         """
@@ -1125,11 +1271,21 @@ class SURF:
             Array of dtdr, alpha, r_accel, dt_scale, nt_out, nr, nlon, inner boundary radius (km),
             rotation period (s), gamma and the pick-up ion flag.
         """
-        return np.array([self.dtdr.value, self.alpha, self.r_accel.value,
-                         self.dt_scale.value, self.nt_out, self.nr, self.nlon,
-                         self.r[0].to('km').value,
-                         self.rotation_period.to(u.s).value, self.gamma,
-                         int(self.pui)])
+        return np.array(
+            [
+                self.dtdr.value,
+                self.alpha,
+                self.r_accel.value,
+                self.dt_scale.value,
+                self.nt_out,
+                self.nr,
+                self.nlon,
+                self.r[0].to("km").value,
+                self.rotation_period.to(u.s).value,
+                self.gamma,
+                int(self.pui),
+            ]
+        )
 
     def _prepare_cmes(self, cme_list):
         """
@@ -1150,19 +1306,25 @@ class SURF:
         cmes = []
         for cme in copy.deepcopy(cme_list):
             if not isinstance(cme, ConeCME):
-                print("Warning: cme_list contained objects other than ConeCME instances."
-                      " These were excluded")
+                print(
+                    "Warning: cme_list contained objects other than ConeCME instances."
+                    " These were excluded"
+                )
                 continue
             if cme.t_launch < 0 * u.s:
-                print(f"Warning: ConeCME had negative t_launch ({cme.t_launch}), "
-                      f"which is not allowed.")
-                print("Warning: This ConeCME object was not passed into the SURF solver")
+                print(
+                    f"Warning: ConeCME had negative t_launch ({cme.t_launch}), "
+                    f"which is not allowed."
+                )
+                print(
+                    "Warning: This ConeCME object was not passed into the SURF solver"
+                )
                 continue
 
-            if self.frame == 'sidereal':
+            if self.frame == "sidereal":
                 # if the solution is in the sideral frame, adjust CME longitudes
                 if earthpos is None:
-                    earthpos = self.get_observer('EARTH')
+                    earthpos = self.get_observer("EARTH")
                 # time and longitude from start of run
                 dt_t0 = (earthpos.time - self.time_init).to(u.s)
                 dlon_t0 = earthpos.lon_hae - earthpos.lon_hae[0]
@@ -1180,15 +1342,21 @@ class SURF:
         for cme in cmes:
             # sanity check the CME initial height is the same as the model inner boundary
             if cme.initial_height != self.r[0]:
-                raise ValueError("CME initial height does not match model inner boundary")
+                raise ValueError(
+                    "CME initial height does not match model inner boundary"
+                )
 
             # check CME speeds aren't so fast they will butt up against the CFL condition.
             if cme.v >= self.v_max:
-                raise ValueError(f'CME speed {cme.v} is larger than allowed for CFL limit'
-                                 f' of {self.v_max}')
+                raise ValueError(
+                    f"CME speed {cme.v} is larger than allowed for CFL limit"
+                    f" of {self.v_max}"
+                )
             elif cme.v >= 0.8 * self.v_max:
-                print(f'Warning: CME speed of {cme.v} is close to CFL limit of {self.v_max}. '
-                      f'Simulation may be unstable')
+                print(
+                    f"Warning: CME speed of {cme.v} is close to CFL limit of {self.v_max}. "
+                    f"Simulation may be unstable"
+                )
 
         # Sort the CMEs in launch order.
         cme_params = np.array([cme.parameter_array(self) for cme in cmes])
@@ -1204,24 +1372,37 @@ class SURF:
         Returns:
             None
         """
-        self.input_iscme_ts = np.zeros((self.model_time.size, self.nlon), dtype='int')
+        self.input_iscme_ts = np.zeros((self.model_time.size, self.nlon), dtype="int")
         if cme_params is None:
             return
         for i in range(self.lon.size):
             lon_out = self.lon.value if self.lon.size == 1 else self.lon[i].value
             if self.compressible:
                 v, isincme, rho, temp = add_cmes_to_input_series(
-                    self.input_v_ts[:, i].value, self.model_time, lon_out,
-                    self.r[0].to('km').value, cme_params, self.latitude.value,
+                    self.input_v_ts[:, i].value,
+                    self.model_time,
+                    lon_out,
+                    self.r[0].to("km").value,
+                    cme_params,
+                    self.latitude.value,
                     rhoinput=self.input_rho_ts[:, i].value,
-                    tempinput=self.input_temp_ts[:, i].value, compressible=True)
-                self.input_rho_ts[:, i] = rho * (u.kg / u.m ** 3)
+                    tempinput=self.input_temp_ts[:, i].value,
+                    compressible=True,
+                )
+                self.input_rho_ts[:, i] = rho * rho_unit
                 self.input_temp_ts[:, i] = temp * u.K
             else:
                 v, isincme, _, _ = add_cmes_to_input_series(
-                    self.input_v_ts[:, i].value, self.model_time, lon_out,
-                    self.r[0].to('km').value, cme_params, self.latitude.value,
-                    rhoinput=None, tempinput=None, compressible=False)
+                    self.input_v_ts[:, i].value,
+                    self.model_time,
+                    lon_out,
+                    self.r[0].to("km").value,
+                    cme_params,
+                    self.latitude.value,
+                    rhoinput=None,
+                    tempinput=None,
+                    compressible=False,
+                )
             self.input_v_ts[:, i] = v * self.kms
             self.input_iscme_ts[:, i] = isincme
 
@@ -1243,7 +1424,9 @@ class SURF:
                 f"The slowest inner-boundary speed ({v_slowest.to_value(self.kms):.0f} km/s) needs "
                 f"a spin-up of {spinup_needed.to_value(u.day):.1f} days to cross the model "
                 f"domain, but the spin-up is {self.buffertime.to_value(u.day):.1f} days. The "
-                "start of the run may still reflect the initial conditions.", stacklevel=3)
+                "start of the run may still reflect the initial conditions.",
+                stacklevel=3,
+            )
 
     def _zeros_grid(self, unit):
         """
@@ -1255,7 +1438,7 @@ class SURF:
         Returns:
             The grid, as a Quantity.
         """
-        return np.zeros((self.nt_out, self.nr, self.nlon), order='F') << unit
+        return np.zeros((self.nt_out, self.nr, self.nlon), order="F") << unit
 
     def _set_time_grid(self, simtime=None, buffertime=None):
         """
@@ -1274,15 +1457,20 @@ class SURF:
             self.simtime = simtime.to(u.s)
         if buffertime is None:
             buffertime = self.buffertime
-        grid = time_grid(self.simtime, self.dt_scale, dr=self.dr, v_max=self.v_max,
-                         buffertime=buffertime)
-        self.dt = grid['dt']
-        self.dtdr = grid['dtdr']
-        self.buffertime = grid['buffertime']
-        self.model_time = grid['model_time']
-        self.dt_out = grid['dt_out']
-        self.nt_out = grid['nt_out']
-        self.time_out = grid['time_out']
+        grid = time_grid(
+            self.simtime,
+            self.dt_scale,
+            dr=self.dr,
+            v_max=self.v_max,
+            buffertime=buffertime,
+        )
+        self.dt = grid["dt"]
+        self.dtdr = grid["dtdr"]
+        self.buffertime = grid["buffertime"]
+        self.model_time = grid["model_time"]
+        self.dt_out = grid["dt_out"]
+        self.nt_out = grid["nt_out"]
+        self.time_out = grid["time_out"]
 
     def ts_from_vlong(self):
         """
@@ -1302,16 +1490,15 @@ class SURF:
         bufferlon = self.twopi * buffertime / self.rotation_period
 
         # Variables to store the input conditions.
-        self.input_v_ts = np.nan * np.ones((model_time.size, nlon)) * (u.km / u.s)
+        self.input_v_ts = np.nan * np.ones((model_time.size, nlon)) * v_unit
         if self.track_b:
             self.input_b_ts = np.nan * np.ones((model_time.size, nlon))
         if self.compressible:
-            self.input_rho_ts = np.nan * np.ones((model_time.size, nlon)) * (u.kg / u.m ** 3)
+            self.input_rho_ts = np.nan * np.ones((model_time.size, nlon)) * rho_unit
             self.input_temp_ts = np.nan * np.ones((model_time.size, nlon)) * u.K
 
         # Loop through model longitudes and compute boundary conditions at each radial profile.
         for i in range(self.lon.size):
-
             if self.lon.size == 1:
                 lon_out = self.lon.value
             else:
@@ -1319,109 +1506,134 @@ class SURF:
 
             # Find the Carrigton longitude range spanned by the spin up and simulation period,
             # centered on simulation longitude
-            lon_start = (lon_out - simlon - dlondt)
-            lon_stop = (lon_out + bufferlon)
+            lon_start = lon_out - simlon - dlondt
+            lon_stop = lon_out + bufferlon
             # Use linspace instead of arange to guarantee exact size match
             num_points = model_time.size
             lonint = np.linspace(lon_start, lon_stop, num_points, endpoint=False)
 
             # Size verification check (can be removed after testing)
-            assert lonint.size == model_time.size, \
+            assert lonint.size == model_time.size, (
                 f"Size mismatch: lonint ({lonint.size}) != model_time ({model_time.size})"
+            )
 
             # Rectify so that it is between 0 - 2pi
             loninit = zerototwopi(lonint)
-            
+
             # Interpolate the inner boundary speed to this higher resolution
-            vinit = np.interp(loninit, self.v_boundary_lons.value, self.v_boundary.value,
-                              period=2 * np.pi)
-            
+            vinit = np.interp(
+                loninit,
+                self.v_boundary_lons.value,
+                self.v_boundary.value,
+                period=2 * np.pi,
+            )
+
             # convert from cr longitude to timesolve
             vinput = np.flipud(vinit) * self.kms
 
             # Additional safety check
             if vinput.size != self.input_v_ts.shape[0]:
-                raise ValueError(f"vinput size ({vinput.size}) does not match "
-                                 f"input_v_ts rows ({self.input_v_ts.shape[0]})")
+                raise ValueError(
+                    f"vinput size ({vinput.size}) does not match "
+                    f"input_v_ts rows ({self.input_v_ts.shape[0]})"
+                )
 
             # Store the input series
             self.input_v_ts[:, i] = vinput
 
             if self.track_b:
-                binit = np.interp(loninit, self.b_boundary_lons.value, self.b_boundary,
-                                  period=2 * np.pi)
+                binit = np.interp(
+                    loninit,
+                    self.b_boundary_lons.value,
+                    self.b_boundary,
+                    period=2 * np.pi,
+                )
                 # convert from cr longitude to timesolve
                 binput = np.flipud(binit)
 
                 if binput.size != self.input_b_ts.shape[0]:
-                    raise ValueError(f"binput size ({binput.size}) does not match "
-                                     f"input_b_ts rows ({self.input_b_ts.shape[0]})")
+                    raise ValueError(
+                        f"binput size ({binput.size}) does not match "
+                        f"input_b_ts rows ({self.input_b_ts.shape[0]})"
+                    )
 
                 # Store the input series
                 self.input_b_ts[:, i] = binput
 
             if self.compressible:
                 # Interpolate density boundary condition
-                rhoinit = np.interp(loninit, self.rho_boundary_lons.value, self.rho_boundary.value,
-                                    period=2 * np.pi)
+                rhoinit = np.interp(
+                    loninit,
+                    self.rho_boundary_lons.value,
+                    self.rho_boundary.value,
+                    period=2 * np.pi,
+                )
                 # convert from cr longitude to timesolve
                 rhoinput = np.flipud(rhoinit) * self.rho_boundary.unit
 
                 if rhoinput.size != self.input_rho_ts.shape[0]:
-                    raise ValueError(f"rhoinput size ({rhoinput.size}) does not match "
-                                     f"input_rho_ts rows ({self.input_rho_ts.shape[0]})")
+                    raise ValueError(
+                        f"rhoinput size ({rhoinput.size}) does not match "
+                        f"input_rho_ts rows ({self.input_rho_ts.shape[0]})"
+                    )
                 # Store the input series
                 self.input_rho_ts[:, i] = rhoinput
 
                 # Interpolate temperature boundary condition
-                tempinit = np.interp(loninit, self.temp_boundary_lons.value,
-                                     self.temp_boundary.value, period=2 * np.pi)
+                tempinit = np.interp(
+                    loninit,
+                    self.temp_boundary_lons.value,
+                    self.temp_boundary.value,
+                    period=2 * np.pi,
+                )
                 # convert from cr longitude to timesolve
                 tempinput = np.flipud(tempinit) * self.temp_boundary.unit
 
                 if tempinput.size != self.input_temp_ts.shape[0]:
-                    raise ValueError(f"tempinput size ({tempinput.size}) does not match "
-                                     f"input_temp_ts rows ({self.input_temp_ts.shape[0]})")
+                    raise ValueError(
+                        f"tempinput size ({tempinput.size}) does not match "
+                        f"input_temp_ts rows ({self.input_temp_ts.shape[0]})"
+                    )
 
                 # Store the input series
                 self.input_temp_ts[:, i] = tempinput
 
-        return
-    
     def process_longitude(self, i, n_cme, n_hcs_max, streak_times):
         """
         Process a single longitude slice in the SURF simulation.
         This helper function is used for parallel execution across longitudes.
         Routes to the appropriate solver based on self.solver setting.
-        
+
         Args:
             i: Longitude index to process
             n_cme: Number of CMEs
             n_hcs_max: Maximum number of HCS particles
             streak_times: Streakline timing data
-            
+
         Returns:
             Tuple of (i, v, cme_r_bounds, cme_v_bounds, hcs_r, streak_r, rho_out, temp_out)
         """
         # Route based on configured solver family.
-        
+
         if self.compressible:
             # Use solve_radial_compressible with selected Riemann solver
-            return self._process_longitude_compressible(i, n_cme, n_hcs_max, streak_times)
+            return self._process_longitude_compressible(
+                i, n_cme, n_hcs_max, streak_times
+            )
         else:
             # HUXt solver uses solve_radial
             return self._process_longitude_builtin(i, n_cme, n_hcs_max, streak_times)
-    
+
     def _process_longitude_builtin(self, i, n_cme, n_hcs_max, streak_times):
         """
         Process a longitude using the built-in solve_radial (huxt solver).
-        
+
         Args:
             i: Longitude index to process
             n_cme: Number of CMEs
             n_hcs_max: Maximum number of HCS particles
             streak_times: Streakline timing data
-            
+
         Returns:
             Tuple of (i, v, cme_r_bounds, cme_v_bounds, hcs_r, streak_r, rho_out, temp_out,
             final_v, final_cme_r, final_cme_v, final_hcs_r, final_hcs_count, final_streak_r).
@@ -1435,20 +1647,20 @@ class SURF:
 
         # Get v_init for this longitude (if restarting from a previous state)
         v_init_lon = None
-        if hasattr(self, '_v_init') and self._v_init is not None:
+        if hasattr(self, "_v_init") and self._v_init is not None:
             v_init_lon = self._v_init[i]
         cme_r_init_lon = None
         cme_v_init_lon = None
         hcs_r_init_lon = None
         hcs_count_init_lon = 0
         streak_r_init_lon = None
-        if hasattr(self, '_cme_r_init') and self._cme_r_init is not None:
+        if hasattr(self, "_cme_r_init") and self._cme_r_init is not None:
             cme_r_init_lon = self._cme_r_init.get(i)
             cme_v_init_lon = self._cme_v_init.get(i)
-        if hasattr(self, '_hcs_r_init') and self._hcs_r_init is not None:
+        if hasattr(self, "_hcs_r_init") and self._hcs_r_init is not None:
             hcs_r_init_lon = self._hcs_r_init.get(i)
             hcs_count_init_lon = self._hcs_count_init.get(i, 0)
-        if hasattr(self, '_streak_r_init') and self._streak_r_init is not None:
+        if hasattr(self, "_streak_r_init") and self._streak_r_init is not None:
             streak_r_init_lon = self._streak_r_init.get(i)
         elif self.track_streak:
             # Keep the full streak/rotation shape even when this longitude
@@ -1456,101 +1668,138 @@ class SURF:
             streak_r_init_lon = np.full(streak_times.shape[1:3], np.nan)
 
         # actually run the solver
-        (v, cme_r_bounds, cme_v_bounds, hcs_r, streak_r,
-         final_v, final_cme_r, final_cme_v, final_hcs_r, final_hcs_count,
-         final_streak_r) = solve_radial(
-                                                                      self.input_v_ts[:, i].value,
-                                                                      bslice,
-                                                                      self.input_iscme_ts[:, i],
-                                                                      self.model_time,
-                                                                      self.rrel.value,
-                                                                      self.model_params,
-                                                                      n_cme, n_hcs_max,
-                                                                      streak_times[i, :, :, :],
-                                                                      v_init=v_init_lon,
-                                                                      cme_r_init=cme_r_init_lon,
-                                                                      cme_v_init=cme_v_init_lon,
-                                                                      hcs_r_init=hcs_r_init_lon,
-                                                                      hcs_count_init=hcs_count_init_lon,
-                                                                      streak_r_init=streak_r_init_lon)
+        (
+            v,
+            cme_r_bounds,
+            cme_v_bounds,
+            hcs_r,
+            streak_r,
+            final_v,
+            final_cme_r,
+            final_cme_v,
+            final_hcs_r,
+            final_hcs_count,
+            final_streak_r,
+        ) = solve_radial(
+            self.input_v_ts[:, i].value,
+            bslice,
+            self.input_iscme_ts[:, i],
+            self.model_time,
+            self.rrel.value,
+            self.model_params,
+            n_cme,
+            n_hcs_max,
+            streak_times[i, :, :, :],
+            v_init=v_init_lon,
+            cme_r_init=cme_r_init_lon,
+            cme_v_init=cme_v_init_lon,
+            hcs_r_init=hcs_r_init_lon,
+            hcs_count_init=hcs_count_init_lon,
+            streak_r_init=streak_r_init_lon,
+        )
 
-        return (i, v, cme_r_bounds, cme_v_bounds, hcs_r, streak_r, None,
-                None, final_v, final_cme_r, final_cme_v, final_hcs_r,
-                final_hcs_count, final_streak_r)
-    
+        return (
+            i,
+            v,
+            cme_r_bounds,
+            cme_v_bounds,
+            hcs_r,
+            streak_r,
+            None,
+            None,
+            final_v,
+            final_cme_r,
+            final_cme_v,
+            final_hcs_r,
+            final_hcs_count,
+            final_streak_r,
+        )
+
     def _process_longitude_compressible(self, i, n_cme, n_hcs_max, streak_times):
         """
         Process a longitude using the compressible solver.
-        
+
         Uses self.solver to select the internal method string.
-        
+
         Args:
             i: Longitude index to process
             n_cme: Number of CMEs
             n_hcs_max: Maximum number of HCS particles
             streak_times: Streakline timing data
-            
+
         Returns:
             Tuple of (i, v, cme_r_bounds, cme_v_bounds, hcs_r, streak_r, rho_out, temp_out)
         """
         # Compute radial grid in km for compressible solver
-        rgrid_km = (self.rrel.value - self.rrel.value[0]) * 695700.0 + self.r[0].to('km').value
+        rgrid_km = (self.rrel.value - self.rrel.value[0]) * 695700.0 + self.r[0].to(
+            "km"
+        ).value
         # Get boundary conditions for this longitude (avoid .value for speed)
         v_bc_kms = self.input_v_ts[:, i].value  # km/s
         rho_bc_kgm3 = self.input_rho_ts[:, i].value  # kg/m³
         T_bc_K = self.input_temp_ts[:, i].value  # K
-        
+
         # OPTIMIZATION: Skip particle tracking setup if nothing to track
         num_particles = None
         particle_injection_rate = None
         particle_release_rate = None
         particle_initial_positions = {}
         hcs_polarities = []  # Initialize HCS polarities list
-        hcs_count = 0
         hcs_count_initial = 0
-        
+
         # Only set up tracking if actually needed
-        if (self.track_cmes and n_cme > 0) or (self.track_b and n_hcs_max > 0) or self.track_streak:
+        if (
+            (self.track_cmes and n_cme > 0)
+            or (self.track_b and n_hcs_max > 0)
+            or self.track_streak
+        ):
             num_particles = {}
             particle_injection_rate = {}
             particle_release_rate = {}
-            
+
             # CME particles: track leading and trailing edges
             if self.track_cmes and n_cme > 0:
                 cme_r_init_lon = None
-                if (hasattr(self, '_cme_r_init')
-                        and self._cme_r_init is not None):
+                if hasattr(self, "_cme_r_init") and self._cme_r_init is not None:
                     cme_r_init_lon = self._cme_r_init.get(i)
                 for cme_id in range(n_cme):
                     # Find times when this CME crosses this longitude
-                    cme_mask = (self.input_iscme_ts[:, i] == cme_id + 1)
+                    cme_mask = self.input_iscme_ts[:, i] == cme_id + 1
                     mask_indices = np.where(cme_mask)[0]
                     t_leading = (
                         self.model_time[mask_indices[0]].value
-                        if mask_indices.size else self.model_time[0].value)
+                        if mask_indices.size
+                        else self.model_time[0].value
+                    )
                     t_trailing = (
                         self.model_time[mask_indices[-1]].value
-                        if mask_indices.size else self.model_time[0].value)
+                        if mask_indices.size
+                        else self.model_time[0].value
+                    )
 
-                    for bound, label in enumerate(('leading', 'trailing')):
-                        key = f'cme_{cme_id}_{label}'
-                        if (cme_r_init_lon is not None
-                                and np.isfinite(
-                                    cme_r_init_lon[cme_id, bound])):
+                    for bound, label in enumerate(("leading", "trailing")):
+                        key = f"cme_{cme_id}_{label}"
+                        if cme_r_init_lon is not None and np.isfinite(
+                            cme_r_init_lon[cme_id, bound]
+                        ):
                             num_particles[key] = 1
-                            particle_injection_rate[key] = [
-                                self.model_time[0].value]
+                            particle_injection_rate[key] = [self.model_time[0].value]
                             particle_release_rate[key] = [
-                                (t_trailing if label == 'trailing'
-                                 and mask_indices.size
-                                 and cme_mask[0]
-                                 else self.model_time[0].value)]
+                                (
+                                    t_trailing
+                                    if label == "trailing"
+                                    and mask_indices.size
+                                    and cme_mask[0]
+                                    else self.model_time[0].value
+                                )
+                            ]
                             particle_initial_positions[key] = [
-                                cme_r_init_lon[cme_id, bound]]
+                                cme_r_init_lon[cme_id, bound]
+                            ]
 
                     if np.any(cme_mask):
-                        leading_key = f'cme_{cme_id}_leading'
-                        trailing_key = f'cme_{cme_id}_trailing'
+                        leading_key = f"cme_{cme_id}_leading"
+                        trailing_key = f"cme_{cme_id}_trailing"
                         if leading_key not in num_particles:
                             num_particles[leading_key] = 1
                             particle_injection_rate[leading_key] = [t_leading]
@@ -1559,38 +1808,33 @@ class SURF:
                             num_particles[trailing_key] = 1
                             particle_injection_rate[trailing_key] = [t_leading]
                             particle_release_rate[trailing_key] = [t_trailing]
-            
+
             # HCS particles: inject at each polarity change
             # Also track the polarity direction for each crossing
             if self.track_b and n_hcs_max > 0:
                 hcs_count = 0
-                if (hasattr(self, '_hcs_r_init')
-                        and self._hcs_r_init is not None):
+                if hasattr(self, "_hcs_r_init") and self._hcs_r_init is not None:
                     hcs_r_init_lon = self._hcs_r_init.get(i)
                     hcs_count = self._hcs_count_init.get(i, 0)
                     hcs_count_initial = hcs_count
                     for ihcs in range(hcs_count):
                         if np.isfinite(hcs_r_init_lon[ihcs, 0]):
-                            key = f'hcs_{ihcs}'
+                            key = f"hcs_{ihcs}"
                             num_particles[key] = 1
-                            particle_injection_rate[key] = [
-                                self.model_time[0].value]
-                            particle_initial_positions[key] = [
-                                hcs_r_init_lon[ihcs, 0]]
-                        hcs_polarities.append(
-                            hcs_r_init_lon[ihcs, 1])
+                            particle_injection_rate[key] = [self.model_time[0].value]
+                            particle_initial_positions[key] = [hcs_r_init_lon[ihcs, 0]]
+                        hcs_polarities.append(hcs_r_init_lon[ihcs, 1])
                 b_input = self.input_b_ts[:, i]
                 for t in range(1, len(b_input)):
-                    diff = b_input[t] - b_input[t-1]
+                    diff = b_input[t] - b_input[t - 1]
                     if diff != 0 and hcs_count < n_hcs_max:
                         t_hcs = self.model_time[t].value
-                        key = f'hcs_{hcs_count}'
+                        key = f"hcs_{hcs_count}"
                         num_particles[key] = 1
                         particle_injection_rate[key] = [t_hcs]
-                        hcs_polarities.append(
-                            1.0 if diff > 0 else -1.0)
+                        hcs_polarities.append(1.0 if diff > 0 else -1.0)
                         hcs_count += 1
-            
+
             # Streakline particles: inject according to streak_times
             if self.track_streak:
                 # streak_times has shape (nlon, n_streaks, n_rots, 2)
@@ -1599,21 +1843,22 @@ class SURF:
                 n_streaks = streak_data.shape[0]
                 n_rots = streak_data.shape[1]
                 streak_r_init_lon = None
-                if (hasattr(self, '_streak_r_init')
-                        and self._streak_r_init is not None):
+                if hasattr(self, "_streak_r_init") and self._streak_r_init is not None:
                     streak_r_init_lon = self._streak_r_init.get(i)
 
                 for istreak in range(n_streaks):
                     for irot in range(n_rots):
-                        streak_name = f'streak_{istreak}_rot_{irot}'
-                        if (streak_r_init_lon is not None
-                                and np.isfinite(
-                                    streak_r_init_lon[istreak, irot])):
+                        streak_name = f"streak_{istreak}_rot_{irot}"
+                        if streak_r_init_lon is not None and np.isfinite(
+                            streak_r_init_lon[istreak, irot]
+                        ):
                             num_particles[streak_name] = 1
                             particle_injection_rate[streak_name] = [
-                                self.model_time[0].value]
+                                self.model_time[0].value
+                            ]
                             particle_initial_positions[streak_name] = [
-                                streak_r_init_lon[istreak, irot]]
+                                streak_r_init_lon[istreak, irot]
+                            ]
                             continue
                         time_idx = streak_data[istreak, irot]
                         if not np.isnan(time_idx):
@@ -1621,26 +1866,26 @@ class SURF:
                             t_inject = t_inject.value
                             num_particles[streak_name] = 1
                             particle_injection_rate[streak_name] = [t_inject]
-            
+
             # If no particles were actually added, revert to no tracking
             if len(num_particles) == 0:
                 num_particles = None
                 particle_injection_rate = None
-        
+
         # Call compressible solver function with selected Riemann solver and particle tracking
         # Strip units from time arrays for solver
         model_time_sec = self.model_time.value
         time_out_sec = self.time_out.value
-        
+
         # Check for restart state (v, rho, temp initial profiles)
         v_init_lon = None
         rho_init_lon = None
         T_init_lon = None
-        if hasattr(self, '_v_init') and self._v_init is not None:
+        if hasattr(self, "_v_init") and self._v_init is not None:
             v_init_lon = self._v_init.get(i)
-        if hasattr(self, '_rho_init') and self._rho_init is not None:
+        if hasattr(self, "_rho_init") and self._rho_init is not None:
             rho_init_lon = self._rho_init.get(i)
-        if hasattr(self, '_temp_init') and self._temp_init is not None:
+        if hasattr(self, "_temp_init") and self._temp_init is not None:
             T_init_lon = self._temp_init.get(i)
 
         v_out_kms, rho_out_kgm3, temp_out_K, particle_data = solve_radial_compressible(
@@ -1664,7 +1909,7 @@ class SURF:
             rho_init_kgm3=rho_init_lon,
             T_init_K=T_init_lon,
         )
-        
+
         # Extract particle positions at output times
         # Particle positions and velocities are populated from trajectories.
         cme_particles_r_out = np.full((n_cme, self.nt_out, 2), np.nan)
@@ -1673,7 +1918,7 @@ class SURF:
         final_hcs_count = hcs_count_initial
         for ihcs, polarity in enumerate(hcs_polarities[:n_hcs_max]):
             hcs_particles_r_out[ihcs, :, 1] = polarity
-        
+
         # Initialize streakline array
         if self.track_streak:
             streak_data = streak_times[i, :, :, 0]
@@ -1682,21 +1927,23 @@ class SURF:
             streak_particles_r_out = np.full((self.nt_out, n_streaks, n_rots), np.nan)
         else:
             streak_particles_r_out = np.full((self.nt_out, 1, 1), np.nan)
-        
-        if particle_data is not None and 'groups' in particle_data:
-            groups = particle_data['groups']
-            
+
+        if particle_data is not None and "groups" in particle_data:
+            groups = particle_data["groups"]
+
             # Get time_out as plain array
             time_out_sec = self.time_out.value
-            
+
             # Process CME particles: the leading and trailing edges of each CME
             if self.track_cmes:
                 for cme_id in range(n_cme):
-                    for edge, side in enumerate(('leading', 'trailing')):
-                        group = groups.get(f'cme_{cme_id}_{side}')
+                    for edge, side in enumerate(("leading", "trailing")):
+                        group = groups.get(f"cme_{cme_id}_{side}")
                         if group is None:
                             continue
-                        r_out, v_out = _sample_trajectory(group, time_out_sec, with_v=True)
+                        r_out, v_out = _sample_trajectory(
+                            group, time_out_sec, with_v=True
+                        )
                         if r_out is not None:
                             cme_particles_r_out[cme_id, :, edge] = r_out
                             cme_particles_v_out[cme_id, :, edge] = v_out
@@ -1705,7 +1952,7 @@ class SURF:
             if self.track_b:
                 # One group per HCS crossing, named 'hcs_<n>'
                 for ihcs in range(n_hcs_max):
-                    group = groups.get(f'hcs_{ihcs}')
+                    group = groups.get(f"hcs_{ihcs}")
                     if group is None:
                         continue
                     # Preserve the monotonically increasing crossing
@@ -1721,7 +1968,7 @@ class SURF:
             if self.track_streak:
                 for istreak in range(n_streaks):
                     for irot in range(n_rots):
-                        group = groups.get(f'streak_{istreak}_rot_{irot}')
+                        group = groups.get(f"streak_{istreak}_rot_{irot}")
                         if group is None:
                             continue
                         r_out, _ = _sample_trajectory(group, time_out_sec)
@@ -1732,46 +1979,59 @@ class SURF:
         final_v = v_out_kms[-1].copy()
         final_cme_r = cme_particles_r_out[:, -1, :].copy()
         final_cme_v = cme_particles_v_out[:, -1, :].copy()
-        final_hcs_r = (
-            hcs_particles_r_out[:, -1, :].copy()
-            if self.track_b else None)
+        final_hcs_r = hcs_particles_r_out[:, -1, :].copy() if self.track_b else None
         final_streak_r = (
-            streak_particles_r_out[-1].copy()
-            if self.track_streak else None)
-        return (i, v_out_kms, cme_particles_r_out, cme_particles_v_out,
-                hcs_particles_r_out, streak_particles_r_out, rho_out_kgm3,
-                temp_out_K, final_v, final_cme_r, final_cme_v, final_hcs_r,
-                final_hcs_count,
-                final_streak_r)
-    
+            streak_particles_r_out[-1].copy() if self.track_streak else None
+        )
+        return (
+            i,
+            v_out_kms,
+            cme_particles_r_out,
+            cme_particles_v_out,
+            hcs_particles_r_out,
+            streak_particles_r_out,
+            rho_out_kgm3,
+            temp_out_K,
+            final_v,
+            final_cme_r,
+            final_cme_v,
+            final_hcs_r,
+            final_hcs_count,
+            final_streak_r,
+        )
+
     def set_gamma(self, new_gamma):
         """
         Update the adiabatic index gamma and recalculate temperature boundary conditions.
-        
+
         This method properly updates gamma throughout the model:
         1. Updates self.gamma
-        2. Updates model_params array used by solvers  
+        2. Updates model_params array used by solvers
         3. Recalculates temperature boundary using Lopez & Freeman (1986) relation
-        
+
         Args:
             new_gamma: New adiabatic index value (typically 5/3 for monoatomic gas)
         """
         self.gamma = new_gamma
-        
+
         # Update gamma in model_params (index 9)
-        if hasattr(self, 'model_params'):
+        if hasattr(self, "model_params"):
             self.model_params[9] = new_gamma
-        
+
         # Recalculate temperature boundary with new gamma if compressible
-        if hasattr(self, 'compressible') and self.compressible:
-            if hasattr(self, 'v_boundary') and hasattr(self, 'temp_boundary'):
-                # Recalculate temperature using new gamma value
-                v_kms = self.v_boundary.to(self.kms).value
-                r_inner = self.r[0].to(u.solRad).value
-                _, temp_from_velocity = get_density_temperature_from_velocity(
-                    v_kms, r_inner, gamma=self.gamma)
-                self.temp_boundary = temp_from_velocity * u.K
-    
+        if (
+            getattr(self, "compressible", False)
+            and hasattr(self, "v_boundary")
+            and hasattr(self, "temp_boundary")
+        ):
+            # Recalculate temperature using new gamma value
+            v_kms = self.v_boundary.to(self.kms).value
+            r_inner = self.r[0].to(u.solRad).value
+            _, temp_from_velocity = get_density_temperature_from_velocity(
+                v_kms, r_inner, gamma=self.gamma
+            )
+            self.temp_boundary = temp_from_velocity * u.K
+
     def get_final_state(self):
         """
         Extract the final radial state from a completed SURF run so that a
@@ -1794,22 +2054,22 @@ class SURF:
             rho = self.rho_grid[-1, :, :].value.copy()
             temp = self.temp_grid[-1, :, :].value.copy()
 
-        state = {'v': v, 'rho': rho, 'temp': temp}
-        if hasattr(self, 'cme_particles_r') and self.cme_particles_r.shape[1]:
-            state['cme_r'] = self.cme_particles_r[:, -1, :, :].value.copy()
-            state['cme_v'] = self.cme_particles_v[:, -1, :, :].value.copy()
-        if self.track_b and getattr(self, '_final_hcs_r_state', None):
-            state['hcs_r'] = np.stack(
-                [self._final_hcs_r_state[i] for i in range(self.nlon)],
-                axis=-1)
-            state['hcs_count'] = np.array(
+        state = {"v": v, "rho": rho, "temp": temp}
+        if hasattr(self, "cme_particles_r") and self.cme_particles_r.shape[1]:
+            state["cme_r"] = self.cme_particles_r[:, -1, :, :].value.copy()
+            state["cme_v"] = self.cme_particles_v[:, -1, :, :].value.copy()
+        if self.track_b and getattr(self, "_final_hcs_r_state", None):
+            state["hcs_r"] = np.stack(
+                [self._final_hcs_r_state[i] for i in range(self.nlon)], axis=-1
+            )
+            state["hcs_count"] = np.array(
                 [self._final_hcs_count_state[i] for i in range(self.nlon)],
-                dtype=np.int64)
-        if (hasattr(self, '_final_streak_r_state')
-                and self._final_streak_r_state):
-            state['streak_r'] = np.stack(
-                [self._final_streak_r_state[i] for i in range(self.nlon)],
-                axis=-1)
+                dtype=np.int64,
+            )
+        if hasattr(self, "_final_streak_r_state") and self._final_streak_r_state:
+            state["streak_r"] = np.stack(
+                [self._final_streak_r_state[i] for i in range(self.nlon)], axis=-1
+            )
         return state
 
     def set_initial_state(self, state):
@@ -1829,11 +2089,12 @@ class SURF:
                    (optional, needed for compressible runs).  Each value is a
                    plain numpy array of shape (nr, nlon).
         """
-        v = state['v']
+        v = state["v"]
         expected_shape = (self.nr, self.nlon)
         if v.shape != expected_shape:
             raise ValueError(
-                f"state['v'] shape {v.shape} does not match model grid {expected_shape}")
+                f"state['v'] shape {v.shape} does not match model grid {expected_shape}"
+            )
 
         # Store one v_init array per longitude for passing into solve_radial
         self._v_init = {}
@@ -1848,30 +2109,39 @@ class SURF:
         self._hcs_r_init = None
         self._hcs_count_init = None
         self._streak_r_init = None
-        if state.get('cme_r') is not None:
+        if state.get("cme_r") is not None:
             self._cme_r_init = {
-                i: state['cme_r'][:, :, i].copy() for i in range(self.nlon)}
+                i: state["cme_r"][:, :, i].copy() for i in range(self.nlon)
+            }
             self._cme_v_init = {
-                i: state['cme_v'][:, :, i].copy() for i in range(self.nlon)}
-        if state.get('hcs_r') is not None:
+                i: state["cme_v"][:, :, i].copy() for i in range(self.nlon)
+            }
+        if state.get("hcs_r") is not None:
             self._hcs_r_init = {
-                i: state['hcs_r'][:, :, i].copy()
-                for i in range(self.nlon)}
+                i: state["hcs_r"][:, :, i].copy() for i in range(self.nlon)
+            }
             self._hcs_count_init = {
-                i: int(state['hcs_count'][i]) for i in range(self.nlon)}
-        if state.get('streak_r') is not None:
+                i: int(state["hcs_count"][i]) for i in range(self.nlon)
+            }
+        if state.get("streak_r") is not None:
             self._streak_r_init = {
-                i: state['streak_r'][:, :, i].copy()
-                for i in range(self.nlon)}
-        if self.compressible and state.get('rho') is not None and state.get('temp') is not None:
-            rho = state['rho']
-            temp = state['temp']
+                i: state["streak_r"][:, :, i].copy() for i in range(self.nlon)
+            }
+        if (
+            self.compressible
+            and state.get("rho") is not None
+            and state.get("temp") is not None
+        ):
+            rho = state["rho"]
+            temp = state["temp"]
             if rho.shape != expected_shape:
                 raise ValueError(
-                    f"state['rho'] shape {rho.shape} does not match model grid {expected_shape}")
+                    f"state['rho'] shape {rho.shape} does not match model grid {expected_shape}"
+                )
             if temp.shape != expected_shape:
                 raise ValueError(
-                    f"state['temp'] shape {temp.shape} does not match model grid {expected_shape}")
+                    f"state['temp'] shape {temp.shape} does not match model grid {expected_shape}"
+                )
             self._rho_init = {}
             self._temp_init = {}
             for i in range(self.nlon):
@@ -1881,7 +2151,7 @@ class SURF:
         # A restart needs no spin-up
         self._set_time_grid(buffertime=0 * u.s)
 
-    def solve(self, cme_list, streak_carr=np.array([])*u.rad, save=False, tag=''):
+    def solve(self, cme_list, streak_carr=empty_array * u.rad, save=False, tag=""):
         """
         Solve SURF for the provided longitudinal boundary conditions and cme list. Updates the
         SURF.v_grid
@@ -1894,7 +2164,7 @@ class SURF:
         Returns:
             None
         """
-        
+
         # Update model_params with current alpha and gamma values
         # (in case user changed them after initialization)
         self.model_params = self._model_params()
@@ -1920,16 +2190,20 @@ class SURF:
             # CME input has been parsed as input - set up some dummy coneCME's
             # to hold the CME tracking data
             n_cme = int(np.nanmax(self.input_iscme_ts))
-            if hasattr(self, '_chunk_n_cme'):
+            if hasattr(self, "_chunk_n_cme"):
                 n_cme = max(n_cme, self._chunk_n_cme)
-            if hasattr(self, '_cme_r_init') and self._cme_r_init:
-                n_cme = max(
-                    n_cme, next(iter(self._cme_r_init.values())).shape[0])
+            if hasattr(self, "_cme_r_init") and self._cme_r_init:
+                n_cme = max(n_cme, next(iter(self._cme_r_init.values())).shape[0])
             # Create dummy CME list to sort the boundaries
             self.cmes = []
-            for _ in range(0, n_cme):
-                cme = ConeCME(t_launch=0 * u.s, longitude=0 * u.deg,
-                              width=0 * u.deg, v=0 * self.kms, thickness=0 * u.solRad)
+            for _ in range(n_cme):
+                cme = ConeCME(
+                    t_launch=0 * u.s,
+                    longitude=0 * u.deg,
+                    width=0 * u.deg,
+                    v=0 * self.kms,
+                    thickness=0 * u.solRad,
+                )
                 self.cmes.append(cme)
         else:
             # CME input has not been specified, but ConeCME's may have been input
@@ -1940,12 +2214,16 @@ class SURF:
         # Boundary CMEs still affect the solution when tracking is disabled,
         # but no tracer storage or tracer integration is then required.
         n_cme_tracers = n_cme if self.track_cmes else 0
-        self.cme_particles_r = np.full((n_cme_tracers, self.nt_out, 2, self.nlon),
-                                       np.nan) * u.dimensionless_unscaled
-        self.cme_particles_v = np.full((n_cme_tracers, self.nt_out, 2, self.nlon),
-                                       np.nan) * u.dimensionless_unscaled
+        self.cme_particles_r = (
+            np.full((n_cme_tracers, self.nt_out, 2, self.nlon), np.nan)
+            * u.dimensionless_unscaled
+        )
+        self.cme_particles_v = (
+            np.full((n_cme_tracers, self.nt_out, 2, self.nlon), np.nan)
+            * u.dimensionless_unscaled
+        )
 
-        # ======================================================================    
+        # ======================================================================
         # Set up the HCS test particle position field
         # ======================================================================
         n_hcs_max = 0
@@ -1958,10 +2236,12 @@ class SURF:
 
             # create variables to store the HCS positions
             n_hcs_max = int(max(n_hcs)) + 1
-            if hasattr(self, '_chunk_n_hcs_max'):
+            if hasattr(self, "_chunk_n_hcs_max"):
                 n_hcs_max = self._chunk_n_hcs_max
-            self.hcs_particles_r = np.full((n_hcs_max, self.nt_out, 2, self.nlon),
-                                           np.nan) * u.dimensionless_unscaled
+            self.hcs_particles_r = (
+                np.full((n_hcs_max, self.nt_out, 2, self.nlon), np.nan)
+                * u.dimensionless_unscaled
+            )
 
         # ======================================================================
         # Set up the streak lines
@@ -1973,22 +2253,27 @@ class SURF:
             # Chunked runs use the full-run clock here.  This keeps rotation
             # slots stable between chunks and prevents every chunk from
             # reinjecting the first-rotation particles.
-            chunk_offset = getattr(
-                self, '_streak_chunk_offset', 0.0 * u.s)
+            chunk_offset = getattr(self, "_streak_chunk_offset", 0.0 * u.s)
             full_streak_duration = getattr(
-                self, '_streak_full_duration',
-                self.model_time[-1] - self.model_time[0])
+                self, "_streak_full_duration", self.model_time[-1] - self.model_time[0]
+            )
             streak_buffertime = getattr(
-                self, '_streak_full_buffertime', self.buffertime)
+                self, "_streak_full_buffertime", self.buffertime
+            )
             absolute_model_time = self.model_time + chunk_offset
             nrot = getattr(
-                self, '_streak_nrot',
-                int(np.ceil((full_streak_duration + self.buffertime)
-                            / self.rotation_period) + 1))
+                self,
+                "_streak_nrot",
+                int(
+                    np.ceil(
+                        (full_streak_duration + self.buffertime) / self.rotation_period
+                    )
+                    + 1
+                ),
+            )
             streak_times = np.ones((self.nlon, len(streak_carr), nrot, 2)) * np.nan
             # Injection times (in s) set by solve_chunked for the full run
-            full_injection_times = getattr(
-                self, '_streak_injection_times', None)
+            full_injection_times = getattr(self, "_streak_injection_times", None)
             # Work in plain seconds and radians; unit arithmetic inside these loops is slow.
             model_time_s = absolute_model_time.to_value(u.s)
             period = self.rotation_period.to_value(u.s)
@@ -1999,7 +2284,6 @@ class SURF:
 
             # work out the source longitude at start of spin up
             for istreak, carr in enumerate(streak_carr):
-
                 # convert from Carrington longitude to model lon at t=0
                 lon_src = zerototwopi(carr - self.cr_lon_init).to_value(u.rad)
 
@@ -2016,23 +2300,27 @@ class SURF:
                 # the x coordinates, which are seconds, and corrupts chunked
                 # streakline footpoints.
                 streak_lon_unwrapped = np.unwrap(streak_lon_t)
-                self.streak_lon_r0[:, istreak] = zerototwopi(np.interp(
-                    self.time_out.to_value(self.model_time.unit),
-                    self.model_time.to_value(self.model_time.unit),
-                    streak_lon_unwrapped))
+                self.streak_lon_r0[:, istreak] = zerototwopi(
+                    np.interp(
+                        self.time_out.to_value(self.model_time.unit),
+                        self.model_time.to_value(self.model_time.unit),
+                        streak_lon_unwrapped,
+                    )
+                )
 
                 for ilon, lon in enumerate(lon_values):
-                    for irot in range(0, nrot):
+                    for irot in range(nrot):
                         if full_injection_times is not None:
                             injection_time = full_injection_times[ilon, istreak, irot]
                             if np.isnan(injection_time):
                                 continue
                             id_in = np.argmin(abs(model_time_s - injection_time))
-                            if (id_in > 0
-                                    and id_in < len(model_time_s) - 1
-                                    and abs(model_time_s[id_in] - injection_time) <= dt / 2):
-                                streak_times[
-                                    ilon, istreak, irot, 0] = id_in
+                            if (
+                                id_in > 0
+                                and id_in < len(model_time_s) - 1
+                                and abs(model_time_s[id_in] - injection_time) <= dt / 2
+                            ):
+                                streak_times[ilon, istreak, irot, 0] = id_in
                             continue
 
                         target_in = lon - dlon / 2 + 2 * np.pi * irot
@@ -2040,27 +2328,35 @@ class SURF:
                         # grid, then locate that absolute instant in this
                         # chunk.  A truncated chunk endpoint must not change
                         # which model step owns the injection.
-                        crossing_time = (target_in - lon_0) * period / (2 * np.pi) - buffer_s
+                        crossing_time = (target_in - lon_0) * period / (
+                            2 * np.pi
+                        ) - buffer_s
                         full_step = np.rint((crossing_time + buffer_s) / dt)
                         injection_time = -buffer_s + full_step * dt
                         id_in = np.argmin(abs(model_time_s - injection_time))
-                        id_out = np.argmin(abs(streak_lon_t -
-                                               (lon + dlon / 2 + 2 * np.pi * irot)))
+                        id_out = np.argmin(
+                            abs(streak_lon_t - (lon + dlon / 2 + 2 * np.pi * irot))
+                        )
 
                         # argmin selects an endpoint when this full-run step
                         # lies outside the current chunk; reject that alias.
                         is_local_crossing = (
-                            abs(model_time_s[id_in] - injection_time) <= dt / 2)
-                        if (id_in > 0
-                                and id_in < len(model_time_s) - 1
-                                and is_local_crossing):
+                            abs(model_time_s[id_in] - injection_time) <= dt / 2
+                        )
+                        if (
+                            id_in > 0
+                            and id_in < len(model_time_s) - 1
+                            and is_local_crossing
+                        ):
                             streak_times[ilon, istreak, irot, 0] = id_in
                             streak_times[ilon, istreak, irot, 1] = id_out
 
             # self.streak_times = streak_times
-            self.streak_particles_r = np.zeros((self.nt_out,
-                                                len(streak_carr), nrot,
-                                                self.nlon)) * np.nan * u.dimensionless_unscaled
+            self.streak_particles_r = (
+                np.zeros((self.nt_out, len(streak_carr), nrot, self.nlon))
+                * np.nan
+                * u.dimensionless_unscaled
+            )
 
         else:
             streak_times = np.ones((self.nlon, 1, 1, 1)) * np.nan
@@ -2079,30 +2375,48 @@ class SURF:
         self._final_streak_r_state = {}
         if self.parallel:
             # Parallel execution using joblib
-            results = Parallel(n_jobs=-1, backend='threading')(
-                delayed(self.process_longitude)(i, n_cme_tracers, n_hcs_max, streak_times)
+            results = Parallel(n_jobs=-1, backend="threading")(
+                delayed(self.process_longitude)(
+                    i, n_cme_tracers, n_hcs_max, streak_times
+                )
                 for i in range(self.lon.size)
             )
         else:
-            results = (self.process_longitude(i, n_cme_tracers, n_hcs_max, streak_times)
-                       for i in range(self.lon.size))
+            results = (
+                self.process_longitude(i, n_cme_tracers, n_hcs_max, streak_times)
+                for i in range(self.lon.size)
+            )
 
         # Save the output at each longitude
-        for (i, v, cme_r_bounds, cme_v_bounds, hcs_r, streak_r,
-             rho_out, temp_out, final_v, final_cme_r,
-             final_cme_v, final_hcs_r, final_hcs_count,
-             final_streak_r) in results:
+        for (
+            i,
+            v,
+            cme_r_bounds,
+            cme_v_bounds,
+            hcs_r,
+            streak_r,
+            rho_out,
+            temp_out,
+            final_v,
+            final_cme_r,
+            final_cme_v,
+            final_hcs_r,
+            final_hcs_count,
+            final_streak_r,
+        ) in results:
             self.v_grid[:, :, i] = v * self.kms
             self.cme_particles_r[:, :, :, i] = cme_r_bounds * u.dimensionless_unscaled
             self.cme_particles_v[:, :, :, i] = cme_v_bounds * u.dimensionless_unscaled
             if self.track_b:
                 self.hcs_particles_r[:, :, :, i] = hcs_r * u.dimensionless_unscaled
             if self.track_streak:
-                self.streak_particles_r[:, :, :, i] = streak_r * u.dimensionless_unscaled
-            
+                self.streak_particles_r[:, :, :, i] = (
+                    streak_r * u.dimensionless_unscaled
+                )
+
             # Save density and temperature output for compressible solver
             if self.compressible:
-                self.rho_grid[:, :, i] = rho_out * (u.kg / u.m ** 3)
+                self.rho_grid[:, :, i] = rho_out * rho_unit
                 self.temp_grid[:, :, i] = temp_out * u.K
             self._final_v_state[i] = final_v
             self._final_cme_r_state[i] = final_cme_r
@@ -2113,8 +2427,9 @@ class SURF:
             if self.track_streak and final_streak_r is not None:
                 self._final_streak_r_state[i] = final_streak_r
         # Update CMEs positions by tracking through the solution.
-        if (self.track_cmes
-                and not getattr(self, '_defer_cme_coordinate_tracking', False)):
+        if self.track_cmes and not getattr(
+            self, "_defer_cme_coordinate_tracking", False
+        ):
             updated_cmes = []
             for cme_num, cme in enumerate(self.cmes):
                 cme._track_(self, cme_num)
@@ -2124,19 +2439,22 @@ class SURF:
 
         # Create the bgrid
         if self.track_b:
-
             if self.nlon == 1:
                 lons = np.array([self.lon.value])
             else:
                 lons = self.lon.value
 
-            self.b_grid = bgrid_from_hcs(self.hcs_particles_r, self.input_b_ts,
-                                         self.model_time.value,
-                                         self.time_out.value,
-                                         self.r.to(u.km).value, lons)
+            self.b_grid = bgrid_from_hcs(
+                self.hcs_particles_r,
+                self.input_b_ts,
+                self.model_time.value,
+                self.time_out.value,
+                self.r.to(u.km).value,
+                lons,
+            )
 
         if save:
-            if tag == '':
+            if tag == "":
                 print("Warning, blank tag means file likely to be overwritten")
             self.save(tag=tag)
 
@@ -2149,9 +2467,8 @@ class SURF:
         self._hcs_r_init = None
         self._hcs_count_init = None
         self._streak_r_init = None
-        return
 
-    def save(self, tag=''):
+    def save(self, tag=""):
         """
         Save all model fields output to a HDF5 file.
         Args:
@@ -2168,32 +2485,31 @@ class SURF:
             print(f"Warning: {out_filepath} already exists. Overwriting")
             os.remove(out_filepath)
 
-        out_file = h5py.File(out_filepath, 'w')
+        out_file = h5py.File(out_filepath, "w")
 
         # Save the Cone CME parameters to a new group.
-        allcmes = out_file.create_group('ConeCMEs')
+        allcmes = out_file.create_group("ConeCMEs")
         for i, cme in enumerate(self.cmes):
             cme_name = f"ConeCME_{i:02d}"
             cmegrp = allcmes.create_group(cme_name)
             for k, v in cme.__dict__.items():
-
                 if k == "frame":
                     cmegrp.create_dataset(k, data=v)
 
-                if k == 'label':
+                if k == "label":
                     if isinstance(v, str):
                         cmegrp.create_dataset(k, data=v)
                     else:
-                        cmegrp.create_dataset(k, data='None')
+                        cmegrp.create_dataset(k, data="None")
 
                 if k not in ["coords", "frame", "label"]:
                     # check if the CME property has a value (new BOOLs do not)
-                    if hasattr(v, 'value'):
+                    if hasattr(v, "value"):
                         dset = cmegrp.create_dataset(k, data=v.value)
-                        dset.attrs['unit'] = v.unit.to_string()
+                        dset.attrs["unit"] = v.unit.to_string()
                     else:
                         dset = cmegrp.create_dataset(k, data=v)
-                        dset.attrs['unit'] = 'None'
+                        dset.attrs["unit"] = "None"
 
                 # Now handle the dictionary of CME boundary coordinates coords > time_out > position
                 if k == "coords":
@@ -2202,87 +2518,122 @@ class SURF:
                         time_label = f"t_out_{time:03d}"
                         timegrp = coordgrp.create_group(time_label)
                         for pos_label, pos_data in position.items():
-                            if pos_label == 'time':
+                            if pos_label == "time":
                                 timegrp.create_dataset(pos_label, data=pos_data.isot)
                             else:
-                                dset = timegrp.create_dataset(pos_label, data=pos_data.value)
-                                dset.attrs['unit'] = pos_data.unit.to_string()
+                                dset = timegrp.create_dataset(
+                                    pos_label, data=pos_data.value
+                                )
+                                dset.attrs["unit"] = pos_data.unit.to_string()
 
         # Loop over the attributes of model instance and save select keys/attributes.
-        keys = ['cr_num', 'cr_lon_init', 'simtime', 'dt', 'v_max', 'nlon_full',
-                'r_accel', 'alpha', 'gamma',
-                'dt_scale', 'time_out', 'dt_out', 'r', 'dr', 'lon', 'dlon', 'r_grid', 'lon_grid',
-                'v_grid', 'latitude', 'v_boundary', '_v_boundary_init_', 'cme_particles_r',
-                'cme_particles_v', 'streak_particles_r', 'streak_lon_r0', 'hcs_particles_r',
-                'frame', 'track_cmes', 'track_b', 'track_streak', 'compressible', 'solver']
+        keys = [
+            "cr_num",
+            "cr_lon_init",
+            "simtime",
+            "dt",
+            "v_max",
+            "nlon_full",
+            "r_accel",
+            "alpha",
+            "gamma",
+            "dt_scale",
+            "time_out",
+            "dt_out",
+            "r",
+            "dr",
+            "lon",
+            "dlon",
+            "r_grid",
+            "lon_grid",
+            "v_grid",
+            "latitude",
+            "v_boundary",
+            "_v_boundary_init_",
+            "cme_particles_r",
+            "cme_particles_v",
+            "streak_particles_r",
+            "streak_lon_r0",
+            "hcs_particles_r",
+            "frame",
+            "track_cmes",
+            "track_b",
+            "track_streak",
+            "compressible",
+            "solver",
+        ]
 
         # Handle keys to magnetic field arrays seperately
-        mag_keys = ['_b_boundary_init_', 'b_boundary_lons', 'b_boundary', 'b_grid']
+        mag_keys = ["_b_boundary_init_", "b_boundary_lons", "b_boundary", "b_grid"]
 
         # Handle keys to compressible solver arrays separately
-        compressible_keys = ['_rho_boundary_init_', 'rho_boundary_lons', 'rho_boundary', 
-                             '_temp_boundary_init_', 'temp_boundary_lons', 'temp_boundary',
-                             'rho_grid', 'temp_grid']
+        compressible_keys = [
+            "_rho_boundary_init_",
+            "rho_boundary_lons",
+            "rho_boundary",
+            "_temp_boundary_init_",
+            "temp_boundary_lons",
+            "temp_boundary",
+            "rho_grid",
+            "temp_grid",
+        ]
 
         for k, v in self.__dict__.items():
-
             if k in keys:
                 if isinstance(v, str):
                     dset = out_file.create_dataset(k, data=v)
                 elif isinstance(v, u.Quantity):
                     dset = out_file.create_dataset(k, data=v.value)
-                    dset.attrs['unit'] = v.unit.to_string()
+                    dset.attrs["unit"] = v.unit.to_string()
                 elif isinstance(v, np.ndarray):
                     dset = out_file.create_dataset(k, data=v)
-                    dset.attrs['unit'] = u.dimensionless_unscaled.to_string()
+                    dset.attrs["unit"] = u.dimensionless_unscaled.to_string()
                 elif isinstance(v, bool):
                     dset = out_file.create_dataset(k, data=int(v))
-                    dset.attrs['unit'] = "bool"
+                    dset.attrs["unit"] = "bool"
                 elif np.isscalar(v):
                     dset = out_file.create_dataset(k, data=v)
-                    dset.attrs['unit'] = u.dimensionless_unscaled.to_string()
+                    dset.attrs["unit"] = u.dimensionless_unscaled.to_string()
 
                 # Add on the dimensions of the spatial grids
-                if k in ['r_grid', 'lon_grid']:
-                    dset.dims[0].label = 'radius'
-                    dset.dims[1].label = 'longitude'
+                if k in ["r_grid", "lon_grid"]:
+                    dset.dims[0].label = "radius"
+                    dset.dims[1].label = "longitude"
 
                 # Add on the dimensions of the output speed fields.
-                if k == 'v_grid':
-                    dset.dims[0].label = 'time'
-                    dset.dims[1].label = 'radius'
-                    dset.dims[2].label = 'longitude'
+                if k == "v_grid":
+                    dset.dims[0].label = "time"
+                    dset.dims[1].label = "radius"
+                    dset.dims[2].label = "longitude"
 
             # Only save the magnetic field arrays if they exist.
-            if self.track_b:
-                if k in mag_keys:
-                    if isinstance(v, np.ndarray):
-                        dset = out_file.create_dataset(k, data=v)
-                        dset.attrs['unit'] = u.dimensionless_unscaled.to_string()
-                    elif isinstance(v, u.Quantity):
-                        dset = out_file.create_dataset(k, data=v.value)
-                        dset.attrs['unit'] = v.unit.to_string()
+            if self.track_b and k in mag_keys:
+                if isinstance(v, np.ndarray):
+                    dset = out_file.create_dataset(k, data=v)
+                    dset.attrs["unit"] = u.dimensionless_unscaled.to_string()
+                elif isinstance(v, u.Quantity):
+                    dset = out_file.create_dataset(k, data=v.value)
+                    dset.attrs["unit"] = v.unit.to_string()
 
-                    if k == 'b_grid':
-                        dset.dims[0].label = 'time'
-                        dset.dims[1].label = 'radius'
-                        dset.dims[2].label = 'longitude'
+                if k == "b_grid":
+                    dset.dims[0].label = "time"
+                    dset.dims[1].label = "radius"
+                    dset.dims[2].label = "longitude"
 
             # Only save the compressible solver arrays if compressible is True
-            if self.compressible:
-                if k in compressible_keys:
-                    if isinstance(v, np.ndarray):
-                        dset = out_file.create_dataset(k, data=v)
-                        dset.attrs['unit'] = u.dimensionless_unscaled.to_string()
-                    elif isinstance(v, u.Quantity):
-                        dset = out_file.create_dataset(k, data=v.value)
-                        dset.attrs['unit'] = v.unit.to_string()
-                    
-                    # Add dimension labels for grid arrays
-                    if k in ['rho_grid', 'temp_grid']:
-                        dset.dims[0].label = 'time'
-                        dset.dims[1].label = 'radius'
-                        dset.dims[2].label = 'longitude'
+            if self.compressible and k in compressible_keys:
+                if isinstance(v, np.ndarray):
+                    dset = out_file.create_dataset(k, data=v)
+                    dset.attrs["unit"] = u.dimensionless_unscaled.to_string()
+                elif isinstance(v, u.Quantity):
+                    dset = out_file.create_dataset(k, data=v.value)
+                    dset.attrs["unit"] = v.unit.to_string()
+
+                # Add dimension labels for grid arrays
+                if k in ["rho_grid", "temp_grid"]:
+                    dset.dims[0].label = "time"
+                    dset.dims[1].label = "radius"
+                    dset.dims[2].label = "longitude"
 
         out_file.close()
         return out_filepath
@@ -2300,14 +2651,17 @@ class SURF:
         """
         # Ephemeris lookups are slow, and plots and animations ask for the same bodies
         # repeatedly, so keep each one for as long as the model times are unchanged.
-        key = (str(body).upper(), float(self.time_init.jd1), float(self.time_init.jd2),
-               self.time_out.to_value(u.s).tobytes())
-        cache = self.__dict__.setdefault('_observer_cache', {})
+        key = (
+            str(body).upper(),
+            float(self.time_init.jd1),
+            float(self.time_init.jd2),
+            self.time_out.to_value(u.s).tobytes(),
+        )
+        cache = self.__dict__.setdefault("_observer_cache", {})
         if key not in cache:
             cache[key] = Observer(body, self.time_init + self.time_out)
         # A shallow copy, so that reassigning an attribute does not change the cached copy
         return copy.copy(cache[key])
-
 
 
 class SURF3d:
@@ -2316,23 +2670,39 @@ class SURF3d:
     be simulated, plotted, animated, etc. together. Note that at present SURF3D does not allow a
     user to specify the magnetic field, density or temperature at each latiitude. For hydro runs,
     the density and temperature are computed from the empirical OMNI relations.
-    
+
     Attributes inherited from SURF. Additional:
         lat: The list of latitudes of individual SURF runs, in radians from the equator
         nlat: The number of latitudes simulated
         SURFlat: List of individual SURF model classes at each latitude
         v_in: a list of Carrington longitude solar wind profiles at each simulated latitude
-    
+
     """
 
-    def __init__(self, v_map=np.nan * (u.km / u.s), v_map_lat=np.nan * u.rad,
-                 v_map_long=np.nan * u.rad, cr_num=np.nan, cr_lon_init=360.0 * u.deg,
-                 latitude_max=30 * u.deg, latitude_min=-30 * u.deg, r_min=30 * u.solRad,
-                 r_max=240 * u.solRad, lon_out=np.nan * u.rad, lon_start=np.nan * u.rad,
-                 lon_stop=np.nan * u.rad, simtime=5.0 * u.day, dt_scale=1.0,
-                 nlon=128, nlat=45, dr=1.5 * u.solRad,
-                 v_max=3000 * (u.km / u.s), gamma=1.5, solver='huxt',
-                 track_cmes=True):
+    def __init__(
+        self,
+        v_map=np.nan * v_unit,
+        v_map_lat=np.nan * u.rad,
+        v_map_long=np.nan * u.rad,
+        cr_num=np.nan,
+        cr_lon_init=360.0 * u.deg,
+        latitude_max=30 * u.deg,
+        latitude_min=-30 * u.deg,
+        r_min=30 * u.solRad,
+        r_max=240 * u.solRad,
+        lon_out=np.nan * u.rad,
+        lon_start=np.nan * u.rad,
+        lon_stop=np.nan * u.rad,
+        simtime=5.0 * u.day,
+        dt_scale=1.0,
+        nlon=128,
+        nlat=45,
+        dr=1.5 * u.solRad,
+        v_max=3000 * v_unit,
+        gamma=1.5,
+        solver="huxt",
+        track_cmes=True,
+    ):
         """
         Initialise the SURF3D instance.
 
@@ -2368,7 +2738,8 @@ class SURF3d:
         self.latitude_min = latitude_min.to(u.rad)
         self.latitude_max = latitude_max.to(u.rad)
         self.lat, self.nlat = latitude_grid(
-            self.latitude_min, self.latitude_max, nlat=nlat)
+            self.latitude_min, self.latitude_max, nlat=nlat
+        )
         self.track_cmes = track_cmes
 
         if len(v_map_lat) != len(v_map[:, 1]):
@@ -2378,31 +2749,46 @@ class SURF3d:
             raise ValueError("v_map_long and v_map[1, :] must have the same length")
 
         # Get the SURF longitudinal grid
-        longs, dlon, nlon = longitude_grid(
-            lon_start=0.0 * u.rad, lon_stop=2 * np.pi * u.rad, nlon=nlon)
+        longs, _, nlon = longitude_grid(
+            lon_start=0.0 * u.rad, lon_stop=2 * np.pi * u.rad, nlon=nlon
+        )
 
         # Extract the vr value at the given latitudes
         self.v_in = []
         vlong = np.ones(len(v_map_long))
         for thislat in self.lat:
-            for ilong in range(0, len(v_map_long)):
-                vlong[ilong] = np.interp(thislat.value, v_map_lat.value, v_map[:, ilong].value)
+            for ilong in range(len(v_map_long)):
+                vlong[ilong] = np.interp(
+                    thislat.value, v_map_lat.value, v_map[:, ilong].value
+                )
 
             # Interpolate this longitudinal profile to the SURF resolution
-            self.v_in.append(np.interp(longs.value, v_map_long.value, vlong) * (u.km / u.s))
+            self.v_in.append(np.interp(longs.value, v_map_long.value, vlong) * v_unit)
 
         # Set up the model at each latitude
         self.SURFlat = []
-        for i in range(0, self.nlat):
-            self.SURFlat.append(SURF(v_boundary=self.v_in[i],
-                                     latitude=self.lat[i],
-                                     cr_num=cr_num, cr_lon_init=cr_lon_init,
-                                     r_min=r_min, r_max=r_max,
-                                     lon_out=lon_out, lon_start=lon_start, lon_stop=lon_stop,
-                                     simtime=simtime, dt_scale=dt_scale,
-                                     nlon=nlon, dr=dr, v_max=v_max, gamma=gamma, solver=solver,
-                                     track_cmes=self.track_cmes))
-        return
+        for i in range(self.nlat):
+            self.SURFlat.append(
+                SURF(
+                    v_boundary=self.v_in[i],
+                    latitude=self.lat[i],
+                    cr_num=cr_num,
+                    cr_lon_init=cr_lon_init,
+                    r_min=r_min,
+                    r_max=r_max,
+                    lon_out=lon_out,
+                    lon_start=lon_start,
+                    lon_stop=lon_stop,
+                    simtime=simtime,
+                    dt_scale=dt_scale,
+                    nlon=nlon,
+                    dr=dr,
+                    v_max=v_max,
+                    gamma=gamma,
+                    solver=solver,
+                    track_cmes=self.track_cmes,
+                )
+            )
 
     def solve(self, cme_list):
         """
@@ -2415,8 +2801,6 @@ class SURF3d:
         for model in self.SURFlat:
             model.solve(cme_list)
 
-        return
-
 
 def surf_constants():
     """Return the physical constants and design parameters that configure SURF.
@@ -2424,48 +2808,71 @@ def surf_constants():
     Returns:
         constants: A dictionary of constants that configure SURF
     """
-    numba_cache = True # Whether to cache numba-compiled functions to disk. Set True for faster subsequent runs, False for development
-    
-    nlon = 128  # Number of equally spaced longitudes in the full grid [128]
-    dr = 1.5 * u.solRad  # Radial grid step. With v_max, this sets the model time step [1.5 Rs]
-    nlat = 45  # Number of latitude bins for a full latitude grid [45]
-    v_max = 3000 * (u.km / u.s)  # Maximum expected solar wind speed. Sets timestep [3000 km/s]
-    v_min = 270 * (u.km / u.s)  # Minimum expected solar wind speed. Sets spin-up length [270 km/s]
+    numba_cache = True  # Whether to cache numba-compiled functions to disk
+
+    nlon = 128  # Number of longitude bins
+    dr = 1.5 * u.solRad  # Radial grid step
+    nlat = 45  # Number of latitude bins
+    v_max = 3000 * v_unit  # Maximum solar wind speed
+    v_min = 270 * v_unit  # Minimum solar wind speed. Sets spin-up length
 
     # Physical and astronomical constants.
     twopi = 2.0 * np.pi
     daysec = 24 * 60 * 60 * u.s
-    kms = (u.km / u.s)
-    alpha = 0.15 * u.dimensionless_unscaled  # Scale parameter for residual SW acceleration
-                                             # (for incompressible only)
+    kms = v_unit
+    alpha = (
+        0.15 * u.dimensionless_unscaled
+    )  # Scale parameter for residual SW acceleration
     r_accel = 50 * u.solRad  # Spatial scale parameter for residual SW acceleration
     synodic_period = 27.2753 * daysec  # Solar Synodic rotation period from Earth.
     sidereal_period = 25.38 * daysec  # Solar sidereal rotation period
-    
+
     # Typical 1 AU solar wind conditions. Used for CME perturbations and reference values
-    v_sw_1au = 400 * (u.km / u.s)  # Typical solar wind speed at 1 AU
-    n_sw_1au = 5 * (u.cm ** -3)  # Typical solar wind density at 1 AU (~5 protons/cm³)
+    v_sw_1au = 400 * v_unit  # Typical solar wind speed at 1 AU
+    n_sw_1au = 5 * (u.cm**-3)  # Typical solar wind density at 1 AU (~5 protons/cm³)
     T_sw_1au = 1e5 * u.K  # Typical solar wind temperature at 1 AU (~100,000 K)
-    n_sw_21p5 = 600 * (u.cm ** -3)  # Reference ambient proton density at 21.5 Rs
+    n_sw_21p5 = 600 * (u.cm**-3)  # Reference ambient proton density at 21.5 Rs
     T_sw_21p5 = 1e6 * u.K  # Reference ambient temperature at 21.5 Rs
-    valid_solvers = ("huxt", "huxt-pui", "hydro", "hydro-pui",
-                     "hydro-pcm", "hydro-pcm-pui")
-    
+    valid_solvers = (
+        "huxt",
+        "huxt-pui",
+        "hydro",
+        "hydro-pui",
+        "hydro-pcm",
+        "hydro-pcm-pui",
+    )
+
     boltzmann_constant = 1.380649e-23  # J/K
     proton_mass = 1.67262192e-27  # kg
     min_density = 1e-30
     min_pressure = 1e-30
 
-    constants = {'twopi': twopi, 'daysec': daysec, 'kms': kms, 'alpha': alpha,
-                 'r_accel': r_accel, 'v_min': v_min, 'synodic_period': synodic_period,
-                 'sidereal_period': sidereal_period, 'v_max': v_max,
-                 'dr': dr, 'nlon': nlon, 'nlong': nlon, 'nlat': nlat,
-                 'v_sw_1au': v_sw_1au, 'n_sw_1au': n_sw_1au, 'T_sw_1au': T_sw_1au,
-                 'n_sw_21p5': n_sw_21p5, 'T_sw_21p5': T_sw_21p5,
-                 'valid_solvers': valid_solvers, 'numba_cache': numba_cache,
-                 'boltzmann_constant': boltzmann_constant,
-                 'proton_mass': proton_mass, 'min_density': min_density,
-                 'min_pressure': min_pressure}
+    constants = {
+        "twopi": twopi,
+        "daysec": daysec,
+        "kms": kms,
+        "alpha": alpha,
+        "r_accel": r_accel,
+        "v_min": v_min,
+        "synodic_period": synodic_period,
+        "sidereal_period": sidereal_period,
+        "v_max": v_max,
+        "dr": dr,
+        "nlon": nlon,
+        "nlong": nlon,
+        "nlat": nlat,
+        "v_sw_1au": v_sw_1au,
+        "n_sw_1au": n_sw_1au,
+        "T_sw_1au": T_sw_1au,
+        "n_sw_21p5": n_sw_21p5,
+        "T_sw_21p5": T_sw_21p5,
+        "valid_solvers": valid_solvers,
+        "numba_cache": numba_cache,
+        "boltzmann_constant": boltzmann_constant,
+        "proton_mass": proton_mass,
+        "min_density": min_density,
+        "min_pressure": min_pressure,
+    }
 
     return constants
 
@@ -2476,15 +2883,21 @@ def validate_solver_name(solver):
     Raises ValueError with a clear message if not.
     This is the single source of truth used by surf.py, surf_inputs.py and surf_insitu.py.
     """
-    valid_solvers = surf_constants()['valid_solvers']
+    valid_solvers = surf_constants()["valid_solvers"]
     if solver not in valid_solvers:
         valid = ", ".join(f"'{name}'" for name in valid_solvers)
         raise ValueError(f"Invalid solver '{solver}'. Valid options are: {valid}.")
 
 
-
-def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.rad,
-                  save=False, tag='', verbose=True):
+def solve_chunked(
+    model,
+    cme_list,
+    chunk_simtime,
+    streak_carr=empty_array * u.rad,
+    save=False,
+    tag="",
+    verbose=True,
+):
     """
     Run a SURF simulation in time chunks to limit peak memory usage.
 
@@ -2531,13 +2944,16 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
     if n_chunks > 1:
         last_chunk_len = total_simtime - (n_chunks - 1) * chunk_simtime
         tg_last = time_grid(
-            last_chunk_len, model.dt_scale, dr=model.dr, v_max=model.v_max)
-        if tg_last['nt_out'] == 0:
+            last_chunk_len, model.dt_scale, dr=model.dr, v_max=model.v_max
+        )
+        if tg_last["nt_out"] == 0:
             n_chunks -= 1
     if verbose:
-        print(f"solve_chunked: {n_chunks} data chunk(s); first includes spin-up "
-              f"of up to {chunk_simtime.to(u.day):.1f} "
-              f"(total {total_simtime.to(u.day):.1f})")
+        print(
+            f"solve_chunked: {n_chunks} data chunk(s); first includes spin-up "
+            f"of up to {chunk_simtime.to(u.day):.1f} "
+            f"(total {total_simtime.to(u.day):.1f})"
+        )
 
     # ------------------------------------------------------------------
     # Ensure we have the full input time series (including spin-up)
@@ -2552,7 +2968,8 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
         # Generate iscme_ts if not already set
         if np.all(np.isnan(model.input_iscme_ts)):
             model.input_iscme_ts = np.zeros(
-                (model.model_time.size, model.nlon), dtype='int')
+                (model.model_time.size, model.nlon), dtype="int"
+            )
 
     full_cmes = None
     if cme_list and not model.input_iscme_ts_flag:
@@ -2570,10 +2987,11 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
     full_input_v_ts = model.input_v_ts.copy()
     full_model_time = model.model_time.copy()
     full_input_b_ts = model.input_b_ts.copy() if model.track_b else None
-    full_input_iscme_ts = (model.input_iscme_ts.copy()
-                           if full_input_iscme_ts_flag
-                           and not np.all(np.isnan(model.input_iscme_ts))
-                           else None)
+    full_input_iscme_ts = (
+        model.input_iscme_ts.copy()
+        if full_input_iscme_ts_flag and not np.all(np.isnan(model.input_iscme_ts))
+        else None
+    )
     if model.compressible:
         full_input_rho_ts = model.input_rho_ts.copy()
         full_input_temp_ts = model.input_temp_ts.copy()
@@ -2593,16 +3011,16 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
     if isinstance(streak_carr, u.Quantity) and streak_carr.size > 0:
         model._streak_full_duration = full_simtime
         model._streak_full_buffertime = full_buffertime
-        model._streak_nrot = int(np.ceil(
-            (full_simtime + full_buffertime) / model.rotation_period) + 1)
+        model._streak_nrot = int(
+            np.ceil((full_simtime + full_buffertime) / model.rotation_period) + 1
+        )
         # Build the injection schedule once on the original, uninterrupted
         # model-time grid.  Chunks consume this schedule; they must never
         # independently round a crossing to a local endpoint.
         n_streak = len(streak_carr)
         n_rot = model._streak_nrot
         # Injection times, in s, as plain floats; unit arithmetic in these loops is slow.
-        injection_times = np.full(
-            (model.nlon, n_streak, n_rot), np.nan)
+        injection_times = np.full((model.nlon, n_streak, n_rot), np.nan)
         full_model_time_s = full_model_time.to_value(u.s)
         time_from_start = full_model_time_s - full_model_time_s[0]
         period = model.rotation_period.to_value(u.s)
@@ -2622,12 +3040,13 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
     if model.track_b and full_input_b_ts is not None:
         full_b_polarity = np.sign(full_input_b_ts)
         full_hcs_counts = np.sum(
-            np.abs(np.diff(full_b_polarity, axis=0)) > 0.01, axis=0)
+            np.abs(np.diff(full_b_polarity, axis=0)) > 0.01, axis=0
+        )
         model._chunk_n_hcs_max = int(np.max(full_hcs_counts)) + 1
 
     state = None  # will hold the restart state after each chunk
     t_elapsed = 0.0 * u.s
-    ideal_elapsed = 0.0 * u.s   # tracks ideal chunk boundaries for splitting
+    ideal_elapsed = 0.0 * u.s  # tracks ideal chunk boundaries for splitting
 
     for ic in range(n_chunks):
         # The first data chunk performs the normal spin-up.  A separate
@@ -2638,26 +3057,31 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
 
         chunk_start = t_elapsed
         if verbose:
-            print(f"  chunk {ic + 1}/{n_chunks}: "
-                  f"t = {chunk_start.to(u.day):.2f} .. "
-                  f"{ideal_end.to(u.day):.2f}")
+            print(
+                f"  chunk {ic + 1}/{n_chunks}: "
+                f"t = {chunk_start.to(u.day):.2f} .. "
+                f"{ideal_end.to(u.day):.2f}"
+            )
 
         # --- Configure the model for this chunk ---
 
         if state is not None:
             # Restart from previous chunk — skip spin-up
             model.set_initial_state(state)
-        model._set_time_grid(simtime=ideal_end - chunk_start,
-                             buffertime=full_buffertime if state is None else 0 * u.s)
+        model._set_time_grid(
+            simtime=ideal_end - chunk_start,
+            buffertime=full_buffertime if state is None else 0 * u.s,
+        )
 
         # Output times on the full run's timeline (the first HUXt chunk already has them)
         dt_half = 0.5 * model.dt
         if ic > 0 or model.compressible:
             if ic == 0:
-                mask = (full_time_out < ideal_end + dt_half)
+                mask = full_time_out < ideal_end + dt_half
             else:
-                mask = ((full_time_out > chunk_start + dt_half) &
-                        (full_time_out < ideal_end + dt_half))
+                mask = (full_time_out > chunk_start + dt_half) & (
+                    full_time_out < ideal_end + dt_half
+                )
             chunk_time_out_abs = full_time_out[mask]
             model.nt_out = len(chunk_time_out_abs)
             model.dt_out = full_dt_out
@@ -2666,7 +3090,7 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
         # Reallocate output grids for this chunk
         model.v_grid = model._zeros_grid(model.kms)
         if model.compressible:
-            model.rho_grid = model._zeros_grid(u.kg / u.m ** 3)
+            model.rho_grid = model._zeros_grid(rho_unit)
             model.temp_grid = model._zeros_grid(u.K)
 
         chunk_model_time = model.model_time
@@ -2685,9 +3109,9 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
         # Interpolate full input series onto chunk times
         chunk_input_v = np.zeros((nt_chunk, nlon)) * model.kms
         for j in range(nlon):
-            chunk_input_v[:, j] = np.interp(
-                abs_times, full_mt, full_input_v_ts[:, j].value
-            ) * model.kms
+            chunk_input_v[:, j] = (
+                np.interp(abs_times, full_mt, full_input_v_ts[:, j].value) * model.kms
+            )
         model.input_v_ts = chunk_input_v
         model.input_v_ts_flag = True
 
@@ -2700,12 +3124,13 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
             model.input_b_ts = chunk_input_b
 
         if full_input_iscme_ts is not None:
-            chunk_input_iscme = np.zeros((nt_chunk, nlon), dtype='int')
+            chunk_input_iscme = np.zeros((nt_chunk, nlon), dtype="int")
             for j in range(nlon):
-                chunk_input_iscme[:, j] = np.round(np.interp(
-                    abs_times, full_mt,
-                    full_input_iscme_ts[:, j].astype(np.float64)
-                )).astype('int')
+                chunk_input_iscme[:, j] = np.round(
+                    np.interp(
+                        abs_times, full_mt, full_input_iscme_ts[:, j].astype(np.float64)
+                    )
+                ).astype("int")
             model.input_iscme_ts = chunk_input_iscme
             model.input_iscme_ts_flag = True
         else:
@@ -2714,15 +3139,16 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
             model.input_iscme_ts_flag = False
 
         if model.compressible:
-            chunk_input_rho = np.zeros((nt_chunk, nlon)) * (u.kg / u.m ** 3)
+            chunk_input_rho = np.zeros((nt_chunk, nlon)) * rho_unit
             chunk_input_temp = np.zeros((nt_chunk, nlon)) * u.K
             for j in range(nlon):
-                chunk_input_rho[:, j] = np.interp(
-                    abs_times, full_mt, full_input_rho_ts[:, j].value
-                ) * (u.kg / u.m ** 3)
-                chunk_input_temp[:, j] = np.interp(
-                    abs_times, full_mt, full_input_temp_ts[:, j].value
-                ) * u.K
+                chunk_input_rho[:, j] = (
+                    np.interp(abs_times, full_mt, full_input_rho_ts[:, j].value)
+                    * rho_unit
+                )
+                chunk_input_temp[:, j] = (
+                    np.interp(abs_times, full_mt, full_input_temp_ts[:, j].value) * u.K
+                )
             model.input_rho_ts = chunk_input_rho
             model.input_temp_ts = chunk_input_temp
 
@@ -2733,9 +3159,10 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
         # Keep integrating and retaining the raw tracer trajectories in every
         # chunk, but defer the expensive ConeCME.coords materialisation until
         # the complete output timeline has been concatenated below.
-        had_defer_tracking = hasattr(model, '_defer_cme_coordinate_tracking')
+        had_defer_tracking = hasattr(model, "_defer_cme_coordinate_tracking")
         previous_defer_tracking = getattr(
-            model, '_defer_cme_coordinate_tracking', False)
+            model, "_defer_cme_coordinate_tracking", False
+        )
         model._defer_cme_coordinate_tracking = True
         try:
             model.solve([], streak_carr=streak_carr)
@@ -2753,13 +3180,13 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
             if model.compressible:
                 rho_chunks.append(model.rho_grid.value)
                 temp_chunks.append(model.temp_grid.value)
-            if model.track_b and hasattr(model, 'b_grid'):
+            if model.track_b and hasattr(model, "b_grid"):
                 b_chunks.append(model.b_grid.copy())
             cme_r_chunks.append(model.cme_particles_r.value.copy())
             cme_v_chunks.append(model.cme_particles_v.value.copy())
-            if model.track_b and hasattr(model, 'hcs_particles_r'):
+            if model.track_b and hasattr(model, "hcs_particles_r"):
                 hcs_chunks.append(model.hcs_particles_r.value.copy())
-            if model.track_streak and hasattr(model, 'streak_particles_r'):
+            if model.track_streak and hasattr(model, "streak_particles_r"):
                 streak_chunks.append(model.streak_particles_r.value.copy())
                 streak_lon_chunks.append(model.streak_lon_r0.copy())
 
@@ -2777,22 +3204,26 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
     model.time_out = np.concatenate([t.value for t in time_out_chunks]) * model.dt.unit
     model.nt_out = model.v_grid.shape[0]
     if model.compressible:
-        model.rho_grid = np.concatenate(rho_chunks, axis=0) << (u.kg / u.m ** 3)
+        model.rho_grid = np.concatenate(rho_chunks, axis=0) << rho_unit
         model.temp_grid = np.concatenate(temp_chunks, axis=0) << u.K
     if b_chunks:
         model.b_grid = np.concatenate(b_chunks, axis=0)
     if hcs_chunks:
-        model.hcs_particles_r = np.concatenate(
-            hcs_chunks, axis=1) * u.dimensionless_unscaled
+        model.hcs_particles_r = (
+            np.concatenate(hcs_chunks, axis=1) * u.dimensionless_unscaled
+        )
     if streak_chunks:
-        model.streak_particles_r = np.concatenate(
-            streak_chunks, axis=0) * u.dimensionless_unscaled
+        model.streak_particles_r = (
+            np.concatenate(streak_chunks, axis=0) * u.dimensionless_unscaled
+        )
         model.streak_lon_r0 = np.concatenate(streak_lon_chunks, axis=0)
     if cme_r_chunks:
-        model.cme_particles_r = np.concatenate(
-            cme_r_chunks, axis=1) * u.dimensionless_unscaled
-        model.cme_particles_v = np.concatenate(
-            cme_v_chunks, axis=1) * u.dimensionless_unscaled
+        model.cme_particles_r = (
+            np.concatenate(cme_r_chunks, axis=1) * u.dimensionless_unscaled
+        )
+        model.cme_particles_v = (
+            np.concatenate(cme_v_chunks, axis=1) * u.dimensionless_unscaled
+        )
         if full_cmes is not None:
             model.cmes = full_cmes
             if model.track_cmes:
@@ -2803,30 +3234,33 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
     # Check this here, before a chunked model can be saved and later fail in
     # analysis or animation with an unrelated-looking indexing exception.
     timeline_lengths = {
-        'time_out': len(model.time_out),
-        'v_grid': model.v_grid.shape[0],
-        'cme_particles_r': model.cme_particles_r.shape[1],
-        'cme_particles_v': model.cme_particles_v.shape[1],
+        "time_out": len(model.time_out),
+        "v_grid": model.v_grid.shape[0],
+        "cme_particles_r": model.cme_particles_r.shape[1],
+        "cme_particles_v": model.cme_particles_v.shape[1],
     }
     if model.compressible:
-        timeline_lengths['rho_grid'] = model.rho_grid.shape[0]
-        timeline_lengths['temp_grid'] = model.temp_grid.shape[0]
+        timeline_lengths["rho_grid"] = model.rho_grid.shape[0]
+        timeline_lengths["temp_grid"] = model.temp_grid.shape[0]
     if model.track_b:
-        timeline_lengths['b_grid'] = model.b_grid.shape[0]
-        timeline_lengths['hcs_particles_r'] = model.hcs_particles_r.shape[1]
+        timeline_lengths["b_grid"] = model.b_grid.shape[0]
+        timeline_lengths["hcs_particles_r"] = model.hcs_particles_r.shape[1]
     if model.track_streak:
-        timeline_lengths['streak_particles_r'] = model.streak_particles_r.shape[0]
+        timeline_lengths["streak_particles_r"] = model.streak_particles_r.shape[0]
 
     inconsistent = {
-        name: length for name, length in timeline_lengths.items()
+        name: length
+        for name, length in timeline_lengths.items()
         if length != model.nt_out
     }
     if inconsistent:
-        lengths = ', '.join(
-            f'{name}={length}' for name, length in timeline_lengths.items())
+        lengths = ", ".join(
+            f"{name}={length}" for name, length in timeline_lengths.items()
+        )
         raise RuntimeError(
-            'Chunked solve produced inconsistent output timelines: '
-            f'{lengths}. The model has not been saved.')
+            "Chunked solve produced inconsistent output timelines: "
+            f"{lengths}. The model has not been saved."
+        )
 
     # Restore the full input time series
     model.input_v_ts = full_input_v_ts
@@ -2837,17 +3271,23 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
     if full_input_iscme_ts is not None:
         model.input_iscme_ts = full_input_iscme_ts
     model.input_iscme_ts_flag = full_input_iscme_ts_flag
-    if hasattr(model, '_chunk_n_cme'):
+    if hasattr(model, "_chunk_n_cme"):
         del model._chunk_n_cme
-    if hasattr(model, '_chunk_n_hcs_max'):
+    if hasattr(model, "_chunk_n_hcs_max"):
         del model._chunk_n_hcs_max
-    for attr in ('_streak_chunk_offset', '_streak_full_duration',
-                 '_streak_full_buffertime',
-                 '_streak_nrot', '_streak_injection_times',
-                 '_streak_r_init',
-                 '_final_streak_r_state', '_hcs_r_init',
-                 '_hcs_count_init', '_final_hcs_r_state',
-                 '_final_hcs_count_state'):
+    for attr in (
+        "_streak_chunk_offset",
+        "_streak_full_duration",
+        "_streak_full_buffertime",
+        "_streak_nrot",
+        "_streak_injection_times",
+        "_streak_r_init",
+        "_final_streak_r_state",
+        "_hcs_r_init",
+        "_hcs_count_init",
+        "_final_hcs_r_state",
+        "_final_hcs_count_state",
+    ):
         if hasattr(model, attr):
             delattr(model, attr)
     if model.compressible:
@@ -2866,10 +3306,10 @@ def solve_chunked(model, cme_list, chunk_simtime, streak_carr=np.array([]) * u.r
 def _compressible_method_from_solver(solver_name):
     """Map public solver names to internal compressible method strings."""
     method_map = {
-        'hydro': 'hllc-plm-rk2',
-        'hydro-pui': 'hllc-plm-rk2',
-        'hydro-pcm': 'hllc-pcm',
-        'hydro-pcm-pui': 'hllc-pcm',
+        "hydro": "hllc-plm-rk2",
+        "hydro-pui": "hllc-plm-rk2",
+        "hydro-pcm": "hllc-pcm",
+        "hydro-pcm-pui": "hllc-pcm",
     }
     if solver_name not in method_map:
         raise ValueError(f"Solver '{solver_name}' is not a compressible solver.")
@@ -2883,7 +3323,7 @@ def clear_density_temperature_cache(cache_id=None):
     Args:
         cache_id: Optional cache namespace to clear. If None, clears all namespaces.
     """
-    if not hasattr(get_density_temperature_from_velocity, '_cache'):
+    if not hasattr(get_density_temperature_from_velocity, "_cache"):
         return
 
     if cache_id is None:
@@ -2892,96 +3332,98 @@ def clear_density_temperature_cache(cache_id=None):
         get_density_temperature_from_velocity._cache.pop(cache_id, None)
 
 
-
-
 # ==============================================================================
 # Parker Solution Radial Scaling Functions
 # ==============================================================================
 
+
 # JIT-compiled core computation function (defined at module level for caching)
-@jit(nopython=True, cache=surf_constants()['numba_cache'])
-def _compute_parker_mapping(v_from_kms, T_from, n_from, r_from_km, r_to_km, gamma, max_iter=50,
-                            tol=1e-12):
+@jit(nopython=True, cache=surf_constants()["numba_cache"])
+def _compute_parker_mapping(
+    v_from_kms, T_from, n_from, r_from_km, r_to_km, gamma, max_iter=50, tol=1e-12
+):
     """
     Core Parker mapping computation (fully vectorized and JIT-compiled).
-    
+
     All inputs/outputs in SURF standard units:
         v in km/s, T in K, n in cm^-3, r in km
-    
+
     Physical constants in SI used internally.
     """
     # Physical constants (SI)
-    k_B = 1.380649e-23   # J/K
+    k_B = 1.380649e-23  # J/K
     m_p = 1.67262192e-27  # kg
-    
+
     # Convert to SI for consistent computation
     v_from_ms = v_from_kms * 1e3  # m/s
-    r_from_m = r_from_km * 1e3    # m
-    r_to_m = r_to_km * 1e3        # m
-    n_from_m3 = n_from * 1e6      # cm^-3 -> m^-3
-    rho_from = n_from_m3 * m_p    # kg/m^3
-    
+    r_from_m = r_from_km * 1e3  # m
+    r_to_m = r_to_km * 1e3  # m
+    n_from_m3 = n_from * 1e6  # cm^-3 -> m^-3
+    rho_from = n_from_m3 * m_p  # kg/m^3
+
     # Compute Mach number and stagnation conditions at r_from
     p_from = n_from_m3 * k_B * T_from  # Pa
     c_from = np.sqrt(gamma * p_from / rho_from)  # m/s
     M_from = v_from_ms / c_from
-    
+
     # Stagnation temperature - CONSERVED
-    T_t = T_from * (1.0 + (gamma - 1.0)/2.0 * M_from**2)
-    
+    T_t = T_from * (1.0 + (gamma - 1.0) / 2.0 * M_from**2)
+
     # Get reference area A* from conditions at r_from
     # Using area-Mach relation: A/A* = (1/M) * [(2/(γ+1)) * (1 + (γ-1)/2 * M²)]^((γ+1)/(2(γ-1)))
     a = 2.0 / (gamma + 1.0)
     b = (gamma - 1.0) / 2.0
     c = (gamma + 1.0) / (2.0 * (gamma - 1.0))
-    
+
     A_from = r_from_m**2
-    A_norm_from = (1.0/M_from) * (a * (1.0 + b * M_from**2))**c
+    A_norm_from = (1.0 / M_from) * (a * (1.0 + b * M_from**2)) ** c
     A_star = A_from / A_norm_from
-    
+
     # Compute area and normalized area at r_to
     A_to = r_to_m**2
     A_norm_to = A_to / A_star
-    
+
     # Solve for Mach number at r_to using vectorized Newton's method
     n = len(A_norm_to)
     M_to = np.ones(n) * 2.0  # Initial guess
-    
+
     for _ in range(max_iter):
         # Compute area_mach and its derivative
         term = a * (1.0 + b * M_to**2)
-        area = (1.0/M_to) * term**c
+        area = (1.0 / M_to) * term**c
         f = area - A_norm_to
-        
+
         # Derivative: d/dM[(1/M) * term^c]
-        df = -area/M_to + (1.0/M_to) * c * term**(c-1.0) * a * b * 2.0 * M_to
-        
+        df = -area / M_to + (1.0 / M_to) * c * term ** (c - 1.0) * a * b * 2.0 * M_to
+
         # Newton update
         M_new = M_to - f / df
-        
+
         # Check convergence
         if np.max(np.abs(M_new - M_to)) < tol:
             break
         M_to = M_new
-    
+
     # Compute temperature and velocity at r_to
-    T_to = T_t / (1.0 + (gamma - 1.0)/2.0 * M_to**2)
+    T_to = T_t / (1.0 + (gamma - 1.0) / 2.0 * M_to**2)
     c_to = np.sqrt(gamma * k_B * T_to / m_p)  # m/s
     v_to_ms = M_to * c_to
     v_to_kms = v_to_ms / 1e3  # back to km/s
-    
+
     # Compute density using mass conservation (n * v * r^2 = const)
-    n_to = n_from * (r_from_km / r_to_km)**2 * (v_from_kms / v_to_kms)  # cm^-3
-    
+    n_to = n_from * (r_from_km / r_to_km) ** 2 * (v_from_kms / v_to_kms)  # cm^-3
+
     return v_to_kms, n_to, T_to
 
 
-def map_properties_parker(velocity, r_from, r_to, density_from, temperature_from, gamma=1.5):
+def map_properties_parker(
+    velocity, r_from, r_to, density_from, temperature_from, gamma=1.5
+):
     """
     Map solar wind parameters between two heliocentric distances using Parker nozzle equations.
-    
+
     Uses the full Parker nozzle (area-Mach) relation for adiabatic isentropic flow.
-    
+
     Args:
         velocity: Velocity at r_from. Astropy Quantity in km/s.
         r_from: Initial heliocentric distance. Astropy Quantity with length units.
@@ -2989,74 +3431,75 @@ def map_properties_parker(velocity, r_from, r_to, density_from, temperature_from
         density_from: Number density at r_from. Astropy Quantity in cm^-3.
         temperature_from: Temperature at r_from. Astropy Quantity in K.
         gamma: Adiabatic index (default 1.5 for solar wind)
-    
+
     Returns:
         tuple: (velocity at r_to [km/s], density at r_to [cm^-3], temperature at r_to [K])
                All returned as astropy Quantities.
-    
+
     Example:
         >>> v_out = 400 * u.km / u.s
         >>> n_out = 5 * u.cm**-3
         >>> T_out = 1e5 * u.K
         >>> v_in, n_in, T_in = map_properties_parker(v_out, 1*u.au, 0.1*u.au, n_1AU, T_1AU)
     """
-    
+
     # Extract values in standard units
-    v_from_kms = velocity.to((u.km / u.s)).value
+    v_from_kms = velocity.to(v_unit).value
     T_from = temperature_from.to(u.K).value
-    n_from = density_from.to((u.cm ** -3)).value
-    
+    n_from = density_from.to(u.cm**-3).value
+
     # Convert radii to km for the JIT function
     r_from_km = r_from.to(u.km).value
     r_to_km = r_to.to(u.km).value
-    
+
     # Check if we have scalar or array input
-    is_scalar = np.isscalar(v_from_kms) or (hasattr(v_from_kms, 'shape') and v_from_kms.shape == ())
-    
+    is_scalar = np.isscalar(v_from_kms) or (
+        hasattr(v_from_kms, "shape") and v_from_kms.shape == ()
+    )
+
     # Convert scalar to array for unified processing
     if is_scalar:
         v_from_kms = np.array([v_from_kms])
     else:
         v_from_kms = np.asarray(v_from_kms)
-    
+
     # Call the JIT-compiled core function (takes km, km/s, cm^-3, K)
     v_to_kms, n_to, T_to = _compute_parker_mapping(
         v_from_kms, T_from, n_from, r_from_km, r_to_km, gamma
     )
-    
+
     # Convert back to scalar if input was scalar
     if is_scalar:
         v_to_kms = v_to_kms[0]
         n_to = n_to[0]
         T_to = T_to[0]
-    
+
     # Return with units
-    return v_to_kms * (u.km / u.s), n_to * (u.cm ** -3), T_to * u.K
+    return v_to_kms * v_unit, n_to * (u.cm**-3), T_to * u.K
 
 
-def get_omni_lookup_table_at_distance(
-        r_target, lookup_table_path=None, gamma=1.5):
+def get_omni_lookup_table_at_distance(r_target, lookup_table_path=None, gamma=1.5):
     """
     Map the OMNI 1 AU lookup table to a specified heliocentric distance using Parker nozzle
     equations.
-    
+
     This function loads a lookup table of velocity, number density, and temperature at 1 AU
     (typically derived from OMNI data) and maps each entry to the requested distance using
     the Parker nozzle solution (map_properties_parker).
-    
+
     Args:
         r_target: Target heliocentric distance (astropy Quantity with length units, e.g., 0.1*u.au)
-        lookup_table_path: Path to the 1 AU lookup table file. If None, looks for 
+        lookup_table_path: Path to the 1 AU lookup table file. If None, looks for
                           'omni_lookup_table_1AU.txt' in the tests directory.
         gamma: Adiabatic index used to map the 1 AU lookup table to the target
                distance. Default is 1.5.
-    
+
     Returns:
         tuple: (v_array, n_array, T_array) at r_target
                - v_array: Velocities in km/s
                - n_array: Number densities in cm^-3
                - T_array: Temperatures in K
-    
+
     Example:
         >>> v_01au, n_01au, T_01au = get_omni_lookup_table_at_distance(0.1*u.au)
         >>> v_30Rs, n_30Rs, T_30Rs = get_omni_lookup_table_at_distance(30*solRad)
@@ -3064,73 +3507,79 @@ def get_omni_lookup_table_at_distance(
     # Default path to lookup table
     if lookup_table_path is None:
         module_dir = os.path.dirname(os.path.abspath(__file__))
-        lookup_table_path = os.path.join(module_dir, 'data', 'insitu', 'omni_lookup_table_1AU.txt')
-    
+        lookup_table_path = os.path.join(
+            module_dir, "data", "insitu", "omni_lookup_table_1AU.txt"
+        )
+
     if not os.path.exists(lookup_table_path):
-        raise FileNotFoundError(f"Lookup table not found at {lookup_table_path}. "
-                              "Please run tests/analyze_omni_relations.py to generate it.")
-    
+        raise FileNotFoundError(
+            f"Lookup table not found at {lookup_table_path}. "
+            "Please run tests/analyze_omni_relations.py to generate it."
+        )
+
     # Load the 1 AU lookup table
     data = np.loadtxt(lookup_table_path)
     v_1au = data[:, 0]  # km/s
     n_1au = data[:, 1]  # cm^-3
     T_1au = data[:, 2]  # K
-    
+
     # Reference distance (1 AU)
     r_1au = 1.0 * u.au
-    
+
     # Map each entry to the target distance
     v_target = np.zeros_like(v_1au)
     n_target = np.zeros_like(n_1au)
     T_target = np.zeros_like(T_1au)
-    
+
     for i in range(len(v_1au)):
         v_out, n_out, T_out = map_properties_parker(
-            v_1au[i] * (u.km / u.s),
+            v_1au[i] * v_unit,
             r_1au,
             r_target,
-            n_1au[i] * (u.cm ** -3),
+            n_1au[i] * (u.cm**-3),
             T_1au[i] * u.K,
-            gamma=gamma
+            gamma=gamma,
         )
-        
-        v_target[i] = v_out.to((u.km / u.s)).value
-        n_target[i] = n_out.to((u.cm ** -3)).value
+
+        v_target[i] = v_out.to(v_unit).value
+        n_target[i] = n_out.to(u.cm**-3).value
         T_target[i] = T_out.to(u.K).value
-    
+
     return v_target, n_target, T_target
 
 
-def get_density_temperature_from_velocity(v_value, r_target, gamma=1.5, cache_id='global'):
+def get_density_temperature_from_velocity(
+    v_value, r_target, gamma=1.5, cache_id="global"
+):
     """
     Get density and temperature for a given velocity at a specified radial distance.
-    
+
     This function generates a lookup table at the target radial distance by mapping
     OMNI empirical relations from 1 AU via the Parker nozzle solution, then interpolates
     the given velocity to compute number density and temperature.
-    
+
     Uses caching to avoid recomputing the lookup table for the same r_target and gamma, so
     models that share an inner boundary (such as the latitudes of SURF3d) map it once. The
     table depends only on the lookup file, r_target and gamma.
-    
+
     Args:
         v_value: Solar wind velocity in km/s (scalar or array)
         r_target: Target heliocentric distance in solar radii (scalar)
         gamma: Adiabatic index (default 1.5 for solar wind)
         cache_id: Cache namespace key. Clear a namespace with
                   clear_density_temperature_cache() to force the table to be recomputed.
-    
+
     Returns:
         n: Number density in cm^-3 (scalar or array matching v_value)
         T: Temperature in K (scalar or array matching v_value)
-    
+
     Examples:
         >>> n, T = get_density_temperature_from_velocity(400, 30.0)
         >>> n, T = get_density_temperature_from_velocity([350, 400, 450], 30.0)
     """
     # Cache structure:
     #   _cache: {cache_id: {lookup_key: (v_lookup, n_lookup, T_lookup)}}
-    if not hasattr(get_density_temperature_from_velocity, '_cache'):
+    if not hasattr(get_density_temperature_from_velocity, "_cache"):
         get_density_temperature_from_velocity._cache = {}
 
     all_cache = get_density_temperature_from_velocity._cache
@@ -3141,7 +3590,7 @@ def get_density_temperature_from_velocity(v_value, r_target, gamma=1.5, cache_id
         r_target_q = r_target.to(u.solRad)
     else:
         r_target_q = r_target * u.solRad
-    
+
     lookup_key = (round(float(r_target_q.value), 12), round(float(gamma), 12))
 
     # Check if we have cached data for this r_target in this cache namespace
@@ -3153,18 +3602,20 @@ def get_density_temperature_from_velocity(v_value, r_target, gamma=1.5, cache_id
         cache[lookup_key] = (v_lookup, n_lookup, T_lookup)
     else:
         v_lookup, n_lookup, T_lookup = cache[lookup_key]
-    
+
     # Interpolate to get density and temperature at given velocity
     # Use extrapolation for values outside the lookup table range
-    n_interp = np.interp(v_value, v_lookup, n_lookup, 
-                         left=n_lookup[0], right=n_lookup[-1])
-    T_interp = np.interp(v_value, v_lookup, T_lookup,
-                         left=T_lookup[0], right=T_lookup[-1])
-    
+    n_interp = np.interp(
+        v_value, v_lookup, n_lookup, left=n_lookup[0], right=n_lookup[-1]
+    )
+    T_interp = np.interp(
+        v_value, v_lookup, T_lookup, left=T_lookup[0], right=T_lookup[-1]
+    )
+
     return n_interp, T_interp
 
 
-def radial_grid(r_min=30.0 * u.solRad, r_max=240. * u.solRad, dr=None):
+def radial_grid(r_min=30.0 * u.solRad, r_max=240.0 * u.solRad, dr=None):
     """
     Define the radial grid of the SURF model. Step size is fixed, but inner and outer boundary may
     be specified.
@@ -3179,16 +3630,13 @@ def radial_grid(r_min=30.0 * u.solRad, r_max=240. * u.solRad, dr=None):
         nr: The number of radial grid steps.
     """
     if r_min >= r_max:
-        print("Warning, r_min cannot be less than r_max. Defaulting to r_min=21.5rs and r_max=240rs")
-        r_min = 21.5 * u.solRad
-        r_max = 240 * u.solRad
+        raise ValueError("r_min cannot be less than r_max")
 
-    if r_min < 2.0 * u.solRad:
-        print("Warning, r_min should not be less than 5.0rs. Defaulting to 5.0rs")
-        r_min = 5.0 * u.solRad
+    if r_min < 5.0 * u.solRad:
+        raise ValueError("r_min must be greater than 5.0 Rs")
 
     if dr is None:
-        dr = surf_constants()['dr']
+        dr = surf_constants()["dr"]
     if dr <= 0 * u.solRad:
         raise ValueError("dr must be positive")
     dr = dr.to(u.solRad)
@@ -3200,8 +3648,9 @@ def radial_grid(r_min=30.0 * u.solRad, r_max=240. * u.solRad, dr=None):
     return r, dr, rrel, nr
 
 
-def longitude_grid(lon_out=np.nan * u.rad, lon_start=np.nan * u.rad,
-                   lon_stop=np.nan * u.rad, nlon=None):
+def longitude_grid(
+    lon_out=np.nan * u.rad, lon_start=np.nan * u.rad, lon_stop=np.nan * u.rad, nlon=None
+):
     """
     Define the longitude grid of the SURF model.
     Args:
@@ -3221,25 +3670,25 @@ def longitude_grid(lon_out=np.nan * u.rad, lon_start=np.nan * u.rad,
     if np.isfinite(lon_out):
         # Select single longitude only. Check in range
         if (lon_out < 0 * u.rad) | (lon_out > twopi * u.rad):
-            lon_out = zerototwopi(lon_out.to('rad').value)
+            lon_out = zerototwopi(lon_out.to("rad").value)
             lon_out = lon_out * u.rad
 
         single_longitude = True
     elif np.isfinite(lon_start) & np.isfinite(lon_stop):
         # Select a range of longitudes. Check limits in range.
         if (lon_start < 0 * u.rad) | (lon_start > twopi * u.rad):
-            lon_start = zerototwopi(lon_start.to('rad').value)
+            lon_start = zerototwopi(lon_start.to("rad").value)
             lon_start = lon_start * u.rad
 
         if (lon_stop < 0 * u.rad) | (lon_stop > twopi * u.rad):
-            lon_stop = zerototwopi(lon_stop.to('rad').value)
+            lon_stop = zerototwopi(lon_stop.to("rad").value)
             lon_stop = lon_stop * u.rad
 
         longitude_range = True
 
     # Form the full longitude grid.
     if nlon is None:
-        nlon = surf_constants()['nlon']
+        nlon = surf_constants()["nlon"]
     if not isinstance(nlon, (int, np.integer)) or nlon <= 0:
         raise ValueError("nlon must be a positive integer")
     nlon = int(nlon)
@@ -3294,13 +3743,13 @@ def latitude_grid(latitude_min=np.nan, latitude_max=np.nan, nlat=None):
 
     # Form the full longitude grid.
     if nlat is None:
-        nlat = surf_constants()['nlat']
+        nlat = surf_constants()["nlat"]
     if not isinstance(nlat, (int, np.integer)) or nlat <= 1:
         raise ValueError("nlat must be an integer greater than one")
     nlat = int(nlat)
 
     dsinlat = 2 / nlat
-    sinlat_min_full = - 1 + dsinlat / 2.0
+    sinlat_min_full = -1 + dsinlat / 2.0
     sinlat_max_full = 1 - dsinlat / 2.0
     sinlat, dsinlat = np.linspace(sinlat_min_full, sinlat_max_full, nlat, retstep=True)
     lat = np.arcsin(sinlat) * u.rad
@@ -3335,15 +3784,15 @@ def time_grid(simtime, dt_scale, dr=None, v_max=None, buffertime=0 * u.s):
     """
     constants = surf_constants()
     if v_max is None:
-        v_max = constants['v_max']
+        v_max = constants["v_max"]
     if dr is None:
-        dr = constants['dr']
-    if v_max <= 0 * (u.km / u.s):
+        dr = constants["dr"]
+    if v_max <= 0 * v_unit:
         raise ValueError("v_max must be positive")
     if dr <= 0 * u.solRad:
         raise ValueError("dr must be positive")
-    dr = dr.to('km')
-    dt = (dr / v_max).to('s')
+    dr = dr.to("km")
+    dt = (dr / v_max).to("s")
     dtdr = dt / dr
 
     # Model time steps, from the start of spin-up to the end of the simulation
@@ -3351,14 +3800,22 @@ def time_grid(simtime, dt_scale, dr=None, v_max=None, buffertime=0 * u.s):
     n_sim = int(np.ceil((simtime / dt).decompose().value))
     model_time = np.arange(-n_buffer, n_sim + 1) * dt
 
-    nt = np.int32(np.floor(simtime.to(dt.unit) / dt))  # number of time steps in the simulation
+    nt = np.int32(
+        np.floor(simtime.to(dt.unit) / dt)
+    )  # number of time steps in the simulation
     dt_out = dt_scale * dt  # time step of the output
     nt_out = np.int32(nt / dt_scale)  # number of time steps in the output
     time_out = np.arange(0, nt_out) * dt_out  # Output time steps
 
-    time_grid_dict = {'dt': dt, 'dtdr': dtdr, 'buffertime': n_buffer * dt,
-                      'model_time': model_time, 'dt_out': dt_out, 'nt_out': nt_out,
-                      'time_out': time_out}
+    time_grid_dict = {
+        "dt": dt,
+        "dtdr": dtdr,
+        "buffertime": n_buffer * dt,
+        "model_time": model_time,
+        "dt_out": dt_out,
+        "nt_out": nt_out,
+        "time_out": time_out,
+    }
     return time_grid_dict
 
 
@@ -3374,29 +3831,33 @@ def _setup_dirs_():
     # Get path of surf.py
     cwd = os.path.abspath(os.path.dirname(__file__))
 
-    dirs = {'ephemeris': os.path.join(cwd, 'data', 'ephemeris', 'ephemeris.hdf5'),
-            'example_inputs': os.path.join(cwd, 'data', 'example_inputs'),
-            'insitu': os.path.join(cwd, 'data', 'insitu')}
+    dirs = {
+        "ephemeris": os.path.join(cwd, "data", "ephemeris", "ephemeris.hdf5"),
+        "example_inputs": os.path.join(cwd, "data", "example_inputs"),
+        "insitu": os.path.join(cwd, "data", "insitu"),
+    }
 
     # Use appdirs to get platform-specific user data directory
     base_dir = Path(user_data_dir("surf", ""))
-    
-    bc_dir = base_dir / "data" / 'boundary_conditions'
-    bc_dir.mkdir(parents=True, exist_ok=True)
-    dirs['boundary_conditions'] = str(bc_dir)
 
-    sim_dir = base_dir / "data" / 'surf'
+    bc_dir = base_dir / "data" / "boundary_conditions"
+    bc_dir.mkdir(parents=True, exist_ok=True)
+    dirs["boundary_conditions"] = str(bc_dir)
+
+    sim_dir = base_dir / "data" / "surf"
     sim_dir.mkdir(parents=True, exist_ok=True)
-    dirs['SURF_data'] = str(sim_dir)
+    dirs["SURF_data"] = str(sim_dir)
 
     fig_dir = base_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
-    dirs['SURF_figures'] = str(fig_dir)
+    dirs["SURF_figures"] = str(fig_dir)
 
     # The ephemeris is needed by every run. The example_inputs and insitu folders are only needed
     # by the functions that read them, which report a missing file themselves.
-    if not os.path.isfile(dirs['ephemeris']):
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), dirs['ephemeris'])
+    if not os.path.isfile(dirs["ephemeris"]):
+        raise FileNotFoundError(
+            errno.ENOENT, os.strerror(errno.ENOENT), dirs["ephemeris"]
+        )
 
     return dirs
 
@@ -3411,7 +3872,9 @@ def zerototwopi(angles):
         angles_out: The wrapped angles, as a Quantity in radians if the input had angular units,
                     otherwise as plain numbers in radians.
     """
-    has_angle_unit = isinstance(angles, u.Quantity) and angles.unit.physical_type == 'angle'
+    has_angle_unit = (
+        isinstance(angles, u.Quantity) and angles.unit.physical_type == "angle"
+    )
     if has_angle_unit:
         angles_out = angles.to_value(u.rad)
     elif isinstance(angles, u.Quantity):
@@ -3431,22 +3894,34 @@ def zerototwopi(angles):
 # ============================================================================
 # Compressible Solver Integration
 # ============================================================================
-
-
-
-def solve_radial_compressible(v_bc_kms, rho_bc_kgm3, T_bc_K, model_time, time_out,
-                              r_grid, nt_out, nr, gamma=1.5, riemann='hllc-plm-rk2', verbose=False,
-                              num_particles=None, particle_injection_rate=None,
-                              particle_release_rate=None, solver_instance=None,
-                              particle_initial_positions=None,
-                              v_init_kms=None, rho_init_kgm3=None, T_init_K=None,
-                              pui=False):
+def solve_radial_compressible(
+    v_bc_kms,
+    rho_bc_kgm3,
+    T_bc_K,
+    model_time,
+    time_out,
+    r_grid,
+    nt_out,
+    nr,
+    gamma=1.5,
+    riemann="hllc-plm-rk2",
+    verbose=False,
+    num_particles=None,
+    particle_injection_rate=None,
+    particle_release_rate=None,
+    solver_instance=None,
+    particle_initial_positions=None,
+    v_init_kms=None,
+    rho_init_kgm3=None,
+    T_init_K=None,
+    pui=False,
+):
     """
     Solve 1D radial solar wind expansion using a compressible solver with selectable Riemann solver.
-    
-    This function wraps the CompressibleSolver class with proper unit conversions and 
+
+    This function wraps the CompressibleSolver class with proper unit conversions and
     time handling for integration with SURF.
-    
+
     Parameters
     ----------
     v_bc_kms : array_like
@@ -3491,7 +3966,7 @@ def solve_radial_compressible(v_bc_kms, rho_bc_kgm3, T_bc_K, model_time, time_ou
         Initial density profile (kg/m³), shape (nr,).
     T_init_K : ndarray or None, optional
         Initial temperature profile (K), shape (nr,).
-    
+
     Returns
     -------
     v_out : ndarray
@@ -3503,7 +3978,7 @@ def solve_radial_compressible(v_bc_kms, rho_bc_kgm3, T_bc_K, model_time, time_ou
     particle_data : dict or None
         Particle trajectory data if particles are tracked, otherwise None.
         Contains 'groups' dict with particle positions in km at all times
-    
+
     Notes
     -----
     - Uses SURF compressible methods based on HLLC with PLM or PCM reconstruction
@@ -3512,15 +3987,15 @@ def solve_radial_compressible(v_bc_kms, rho_bc_kgm3, T_bc_K, model_time, time_ou
     from surf.surf_solvers import create_solver
 
     KM_TO_M = 1e3  # m/km
-    
+
     # Times are already plain arrays (units stripped by caller)
     model_time_seconds = model_time
     time_out_seconds = time_out
-    
+
     # Convert to SI (m, m/s, kg/m³)
     v_bc_si = v_bc_kms * KM_TO_M  # m/s
     rho_bc_si = rho_bc_kgm3  # already kg/m³
-    
+
     # Convert initial state to SI if provided
     v_init_si = v_init_kms * KM_TO_M if v_init_kms is not None else None
     rho_init_si = rho_init_kgm3  # already kg/m³ if provided
@@ -3529,16 +4004,18 @@ def solve_radial_compressible(v_bc_kms, rho_bc_kgm3, T_bc_K, model_time, time_ou
     if particle_initial_positions:
         particle_initial_positions_si = {
             name: (np.asarray(positions) * KM_TO_M).tolist()
-            for name, positions in particle_initial_positions.items()}
-    
+            for name, positions in particle_initial_positions.items()
+        }
+
     # Convert SURF radial grid to m
     r_grid_m = r_grid * KM_TO_M
-    
+
     # Create output time grid for solver - include spin-up snapshots
     spinup_time_seconds = time_out_seconds[0] - model_time_seconds[0]
-    n_spinup_snaps = max(5, int(spinup_time_seconds / 86400))  # At least 5, or ~1 per day
-    spinup_sampled = np.linspace(model_time_seconds[0], time_out_seconds[0], n_spinup_snaps,
-                                 endpoint=False)
+    n_spinup_snaps = max(5, int(spinup_time_seconds / 86400))
+    spinup_sampled = np.linspace(
+        model_time_seconds[0], time_out_seconds[0], n_spinup_snaps, endpoint=False
+    )
     t_grid_combined = np.concatenate([spinup_sampled, time_out_seconds])
     if spinup_time_seconds <= 0:
         spinup_sampled = np.array([], dtype=float)
@@ -3549,22 +4026,22 @@ def solve_radial_compressible(v_bc_kms, rho_bc_kgm3, T_bc_K, model_time, time_ou
         # so a chunked run would no longer reproduce a single solve().
         spinup_sampled = np.asarray([model_time_seconds[0]])
         t_grid_combined = np.concatenate([spinup_sampled, time_out_seconds])
-    
+
     # Initialize solver with selected method string.
     if solver_instance is None:
         method = riemann
-            
+
         solver = create_solver(
             r_grid=r_grid_m,
             gamma=gamma,
             method=method,
-            cfl=0.7 if 'plm' in method else 0.8,
+            cfl=0.7 if "plm" in method else 0.8,
             pui=pui,
             verbose=verbose,
         )
     else:
         solver = solver_instance
-    
+
     # Run simulation
     results = solver.solve(
         t_grid=t_grid_combined,
@@ -3581,78 +4058,95 @@ def solve_radial_compressible(v_bc_kms, rho_bc_kgm3, T_bc_K, model_time, time_ou
         rho_init=rho_init_si,
         T_init=T_init_si,
     )
-    
+
     # Extract output times (skip spin-up)
     n_spinup = len(spinup_sampled)
-    
+
     # Skip spin-up snapshots, extract only output times
-    v_out_si = results['v'][n_spinup:]
-    rho_out_si = results['rho'][n_spinup:]
-    temp_out_K = results['T'][n_spinup:]
-    
+    v_out_si = results["v"][n_spinup:]
+    rho_out_si = results["rho"][n_spinup:]
+    temp_out_K = results["T"][n_spinup:]
+
     # If solver returned fewer points than expected, interpolate
     if v_out_si.shape[0] != nt_out:
-        
         v_interp = np.zeros((nt_out, nr))
         rho_interp = np.zeros((nt_out, nr))
         temp_interp = np.zeros((nt_out, nr))
-        
+
         # Skip spin-up times to get only output times
-        solver_out_times = results['t'][n_spinup:]
-        
+        solver_out_times = results["t"][n_spinup:]
+
         for ir in range(nr):
-            v_interp[:, ir] = np.interp(time_out_seconds, solver_out_times, v_out_si[:, ir])
-            rho_interp[:, ir] = np.interp(time_out_seconds, solver_out_times, rho_out_si[:, ir])
-            temp_interp[:, ir] = np.interp(time_out_seconds, solver_out_times, temp_out_K[:, ir])
-        
+            v_interp[:, ir] = np.interp(
+                time_out_seconds, solver_out_times, v_out_si[:, ir]
+            )
+            rho_interp[:, ir] = np.interp(
+                time_out_seconds, solver_out_times, rho_out_si[:, ir]
+            )
+            temp_interp[:, ir] = np.interp(
+                time_out_seconds, solver_out_times, temp_out_K[:, ir]
+            )
+
         v_out_si = v_interp
         rho_out_si = rho_interp
         temp_out_K = temp_interp
-    
+
     # Convert to SURF units
     v_out_kms = v_out_si / KM_TO_M  # m/s -> km/s
     rho_out_kgm3 = rho_out_si  # already kg/m³
     temp_out = temp_out_K  # K (no conversion)
-    
+
     # Extract and convert particle data if present
     particle_data = None
-    if 'particles' in results:
-        particle_data_si = results['particles']
-        
+    if "particles" in results:
+        particle_data_si = results["particles"]
+
         # Convert positions to km
-        particle_data = {'groups': {}}
-        for group_name, group_data in particle_data_si['groups'].items():
+        particle_data = {"groups": {}}
+        for group_name, group_data in particle_data_si["groups"].items():
             # Convert positions from m to km
-            r_si = np.asarray(group_data['r'])
-            v_si = np.asarray(group_data['v'])
-            t_sec = np.asarray(group_data['t'])
-            
+            r_si = np.asarray(group_data["r"])
+            v_si = np.asarray(group_data["v"])
+            t_sec = np.asarray(group_data["t"])
+
             if r_si.size == 0:
-                r_km = np.array([])
-                v_km = np.array([])
-                t_sec = np.array([])
+                r_km = empty_array
+                v_km = empty_array
+                t_sec = empty_array
             else:
                 r_km = r_si / KM_TO_M
                 v_km = v_si / KM_TO_M
-            
-            particle_data['groups'][group_name] = {
-                'r': r_km,  # km
-                'v': v_km,  # km/s
-                't': t_sec,  # seconds
-                't_inject': group_data['t_inject'],  # seconds
-                'active': group_data['active'],
-                'n_particles': group_data['n_particles'],
+
+            particle_data["groups"][group_name] = {
+                "r": r_km,  # km
+                "v": v_km,  # km/s
+                "t": t_sec,  # seconds
+                "t_inject": group_data["t_inject"],  # seconds
+                "active": group_data["active"],
+                "n_particles": group_data["n_particles"],
             }
-    
+
     return v_out_kms, rho_out_kgm3, temp_out, particle_data
 
 
-@jit(nopython=True, nogil=True, cache=surf_constants()['numba_cache'])
-def solve_radial(vinput, binput, iscmeinput, model_time, rrel, params,
-                 n_cme, n_hcs_max, streak_times,
-                 v_init=None, cme_r_init=None, cme_v_init=None,
-                 hcs_r_init=None, hcs_count_init=0,
-                 streak_r_init=None):
+@jit(nopython=True, nogil=True, cache=surf_constants()["numba_cache"])
+def solve_radial(
+    vinput,
+    binput,
+    iscmeinput,
+    model_time,
+    rrel,
+    params,
+    n_cme,
+    n_hcs_max,
+    streak_times,
+    v_init=None,
+    cme_r_init=None,
+    cme_v_init=None,
+    hcs_r_init=None,
+    hcs_count_init=0,
+    streak_r_init=None,
+):
     """
     Solve the radial profile as a function of time (including spinup), and
     return radial profile at specified output timesteps.
@@ -3692,9 +4186,11 @@ def solve_radial(vinput, binput, iscmeinput, model_time, rrel, params,
     nr = np.int32(params[5])
     r_boundary = params[7]
     pui = bool(params[10]) if len(params) > 10 else False
-    
+
     # Compute the radial grid for the test particles
-    rgrid = (rrel - rrel[0]) * 695700.0 + r_boundary  # Can't use astropy.units because numba
+    rgrid = (
+        rrel - rrel[0]
+    ) * 695700.0 + r_boundary  # Can't use astropy.units because numba
     dr = rgrid[1] - rgrid[0]
     dt = dtdr * dr
 
@@ -3720,8 +4216,10 @@ def solve_radial(vinput, binput, iscmeinput, model_time, rrel, params,
 
         streak_particles = np.ones((nt_out, n_streaks, n_rots)) * np.nan
         r_streakparticles = (
-            streak_r_init.copy() if streak_r_init is not None
-            else np.ones((n_streaks, n_rots)) * np.nan)
+            streak_r_init.copy()
+            if streak_r_init is not None
+            else np.ones((n_streaks, n_rots)) * np.nan
+        )
     else:
         streak_particles = np.ones((1, 1, 1)) * np.nan
 
@@ -3738,55 +4236,61 @@ def solve_radial(vinput, binput, iscmeinput, model_time, rrel, params,
                 v = v_init.copy()
             else:
                 v = np.ones(nr) * 400
-            r_cmeparticles = (cme_r_init.copy() if cme_r_init is not None
-                              else np.ones((n_cme, 2)) * np.nan)
-            v_cmeparticles = (cme_v_init.copy() if cme_v_init is not None
-                              else np.ones((n_cme, 2)) * np.nan)
+            r_cmeparticles = (
+                cme_r_init.copy()
+                if cme_r_init is not None
+                else np.ones((n_cme, 2)) * np.nan
+            )
+            v_cmeparticles = (
+                cme_v_init.copy()
+                if cme_v_init is not None
+                else np.ones((n_cme, 2)) * np.nan
+            )
             r_hcsparticles = (
-                hcs_r_init.copy() if hcs_r_init is not None
-                else np.ones((n_hcs_max, 2)) * np.nan)
+                hcs_r_init.copy()
+                if hcs_r_init is not None
+                else np.ones((n_hcs_max, 2)) * np.nan
+            )
 
         # Update the inner boundary conditions
         v[0] = vinput[t]
 
         # see if there's an HCS crossing to be inserted at the boundary
         if t > 0:
-            if binput[t] - binput[t - 1] > 0:
-                if hcs_count < n_hcs_max:
-                    r_hcsparticles[hcs_count, 0] = r_boundary
-                    r_hcsparticles[hcs_count, 1] = 1
-                    hcs_count = hcs_count + 1
-            elif binput[t] - binput[t - 1] < 0:
-                if hcs_count < n_hcs_max:
-                    r_hcsparticles[hcs_count, 0] = r_boundary
-                    r_hcsparticles[hcs_count, 1] = -1
-                    hcs_count = hcs_count + 1
+            if binput[t] - binput[t - 1] > 0 and hcs_count < n_hcs_max:
+                r_hcsparticles[hcs_count, 0] = r_boundary
+                r_hcsparticles[hcs_count, 1] = 1
+                hcs_count = hcs_count + 1
+
+            elif binput[t] - binput[t - 1] < 0 and hcs_count < n_hcs_max:
+                r_hcsparticles[hcs_count, 0] = r_boundary
+                r_hcsparticles[hcs_count, 1] = -1
+                hcs_count = hcs_count + 1
 
         # see if there's a new streakline to track and if so, insert at boundary
         if do_streak:
-            for istreak in range(0, n_streaks):
-                for irot in range(0, n_rots):
+            for istreak in range(n_streaks):
+                for irot in range(n_rots):
                     if t == streak_times[istreak, irot, 0]:
                         # add a particle in
                         r_streakparticles[istreak, irot] = r_boundary
 
-        # Compute boundary speed of each CME at this time. 
-        if time > 0:
-            if do_cme == 1:
-                for n in range(n_cme):
-                    # Check if this point is within the cone CME
-                    if iscmeinput[t] > 0:
-                        thiscme = iscmeinput[t] - 1
+        # Compute boundary speed of each CME at this time.
+        if time > 0 and do_cme == 1:
+            for n in range(n_cme):
+                # Check if this point is within the cone CME
+                if iscmeinput[t] > 0:
+                    thiscme = iscmeinput[t] - 1
 
-                        # If the leading edge test particle doesn't exist, add it
-                        if np.isnan(r_cmeparticles[thiscme, 0]):
-                            r_cmeparticles[thiscme, 0] = r_boundary
-                            v_cmeparticles[thiscme, 0] = v[0]
+                    # If the leading edge test particle doesn't exist, add it
+                    if np.isnan(r_cmeparticles[thiscme, 0]):
+                        r_cmeparticles[thiscme, 0] = r_boundary
+                        v_cmeparticles[thiscme, 0] = v[0]
 
-                        # Hold the CME trailing edge test particle at the inner boundary
-                        # Until if condition breaks
-                        r_cmeparticles[thiscme, 1] = r_boundary
-                        v_cmeparticles[thiscme, 1] = v[0]
+                    # Hold the CME trailing edge test particle at the inner boundary
+                    # Until if condition breaks
+                    r_cmeparticles[thiscme, 1] = r_boundary
+                    v_cmeparticles[thiscme, 1] = v[0]
 
         # Update all fields for the given longitude
         u_up = v[1:].copy()
@@ -3794,10 +4298,9 @@ def solve_radial(vinput, binput, iscmeinput, model_time, rrel, params,
 
         # Do a single model time step
         # Solver dispatch: select numerical method based on solver parameter
-        
+
         if pui:
-            u_up_next = _upwind_step_pui_(
-                u_up, u_dn, dtdr, alpha, r_accel, rrel, rgrid)
+            u_up_next = _upwind_step_pui_(u_up, u_dn, dtdr, alpha, r_accel, rrel, rgrid)
         else:
             u_up_next = _upwind_step_(u_up, u_dn, dtdr, alpha, r_accel, rrel)
 
@@ -3806,52 +4309,55 @@ def solve_radial(vinput, binput, iscmeinput, model_time, rrel, params,
 
         # Move the CME test particles forward
         if (t > 0 or cme_r_init is not None) and do_cme:
-            for n in range(0, n_cme):  # loop over each CME
-                for bound in range(0, 2):  # loop over front and rear boundaries
+            for n in range(n_cme):  # loop over each CME
+                for bound in range(2):  # loop over front and rear boundaries
                     if not np.isnan(r_cmeparticles[n, bound]):
                         # Linearly interpolate the speed
                         v_test = np.interp(r_cmeparticles[n, bound] - dr / 2, rgrid, v)
 
                         # Advance the test particle
-                        r_cmeparticles[n, bound] = (r_cmeparticles[n, bound] + v_test * dt)
+                        r_cmeparticles[n, bound] = (
+                            r_cmeparticles[n, bound] + v_test * dt
+                        )
                         v_cmeparticles[n, bound] = v_test
 
-                if r_cmeparticles[n, 0] > rgrid[-1]:
-                    # If the leading edge is past the outer boundary, clamp it at the outer boundary
-                    r_cmeparticles[n, 0] = rgrid[-1]
+                # If the leading edge is past the outer boundary, clamp it at the outer boundary
+                r_cmeparticles[n, 0] = min(r_cmeparticles[n, 0], rgrid[-1])
 
-                if r_cmeparticles[n, 1] > rgrid[-1]:
-                    # If the trailing edge is past the outer boundary, clamp it at the outer
-                    # boundary. This prevents CME contours from being corrupted in plots
-                    r_cmeparticles[n, 1] = rgrid[-1]
+                # If the trailing edge is past the outer boundary, clamp it at the outer
+                # boundary. This prevents CME contours from being corrupted in plots
+                r_cmeparticles[n, 1] = min(r_cmeparticles[n, 1], rgrid[-1])
 
         # Move the HCS test particles forward
         if t > 0 or hcs_r_init is not None:
-            for n in range(0, n_hcs_max):  # loop over each HCS
-
+            for n in range(n_hcs_max):  # loop over each HCS
                 if not np.isnan(r_hcsparticles[n, 0]):
                     # Linearly interpolate the speed
                     v_test = np.interp(r_hcsparticles[n, 0] - dr / 2, rgrid, v)
 
                     # Advance the test particle
-                    r_hcsparticles[n, 0] = (r_hcsparticles[n, 0] + v_test * dt)
+                    r_hcsparticles[n, 0] = r_hcsparticles[n, 0] + v_test * dt
 
                 if r_hcsparticles[n, 0] > rgrid[-1]:
                     # If the leading edge is past the outer boundary, delete
                     r_hcsparticles[n, 0] = np.nan
 
         # move the streak line particles forward
-        if (t > 0 or (streak_r_init is not None
-                      and np.any(~np.isnan(streak_r_init)))) and do_streak:
-            for istreak in range(0, n_streaks):
-                for irot in range(0, n_rots):
+        if (
+            t > 0 or (streak_r_init is not None and np.any(~np.isnan(streak_r_init)))
+        ) and do_streak:
+            for istreak in range(n_streaks):
+                for irot in range(n_rots):
                     if not np.isnan(r_streakparticles[istreak, irot]):
                         # Linearly interpolate the speed
-                        v_test = np.interp(r_streakparticles[istreak, irot] - dr / 2, rgrid, v)
+                        v_test = np.interp(
+                            r_streakparticles[istreak, irot] - dr / 2, rgrid, v
+                        )
 
                         # Advance the test particle
-                        r_streakparticles[istreak, irot] = (r_streakparticles[istreak, irot]
-                                                            + v_test * dt)
+                        r_streakparticles[istreak, irot] = (
+                            r_streakparticles[istreak, irot] + v_test * dt
+                        )
 
                     if r_streakparticles[istreak, irot] > rgrid[-1]:
                         # If the leading edge is past the outer boundary, delete
@@ -3860,29 +4366,45 @@ def solve_radial(vinput, binput, iscmeinput, model_time, rrel, params,
         # Save this frame to output if it is an output time step
         if time >= 0:
             iter_count = iter_count + 1
-            if iter_count == dt_scale:
-                if t_out <= nt_out - 1:
-                    v_grid[t_out, :] = v.copy()
-                    cme_particles_r[:, t_out, :] = r_cmeparticles.copy()
-                    cme_particles_v[:, t_out, :] = v_cmeparticles.copy()
-                    hcs_particles[:, t_out, :] = r_hcsparticles.copy()
-                    hcs_count_out = hcs_count
-                    if do_streak:
-                        streak_particles[t_out, :, :] = r_streakparticles.copy()
+            if iter_count == dt_scale and t_out <= nt_out - 1:
+                v_grid[t_out, :] = v.copy()
+                cme_particles_r[:, t_out, :] = r_cmeparticles.copy()
+                cme_particles_v[:, t_out, :] = v_cmeparticles.copy()
+                hcs_particles[:, t_out, :] = r_hcsparticles.copy()
+                hcs_count_out = hcs_count
+                if do_streak:
+                    streak_particles[t_out, :, :] = r_streakparticles.copy()
 
-                    t_out = t_out + 1
-                    iter_count = 0
+                t_out = t_out + 1
+                iter_count = 0
 
-    return (v_grid, cme_particles_r, cme_particles_v, hcs_particles,
-            streak_particles, v, r_cmeparticles,
-            v_cmeparticles, hcs_particles[:, -1, :].copy(), hcs_count_out,
-            (streak_particles[-1].copy()
-             if do_streak and nt_out > 0 else np.empty((0, 0))))
+    return (
+        v_grid,
+        cme_particles_r,
+        cme_particles_v,
+        hcs_particles,
+        streak_particles,
+        v,
+        r_cmeparticles,
+        v_cmeparticles,
+        hcs_particles[:, -1, :].copy(),
+        hcs_count_out,
+        (streak_particles[-1].copy() if do_streak and nt_out > 0 else np.empty((0, 0))),
+    )
 
 
-@jit(nopython=True, cache=surf_constants()['numba_cache'])
-def add_cmes_to_input_series(vinput, model_time, lon, r_boundary, cme_params, latitude,
-                             rhoinput=None, tempinput=None, compressible=False):
+@jit(nopython=True, cache=surf_constants()["numba_cache"])
+def add_cmes_to_input_series(
+    vinput,
+    model_time,
+    lon,
+    r_boundary,
+    cme_params,
+    latitude,
+    rhoinput=None,
+    tempinput=None,
+    compressible=False,
+):
     """
     Add CMEs to the model input time series
     Args:
@@ -3896,7 +4418,7 @@ def add_cmes_to_input_series(vinput, model_time, lon, r_boundary, cme_params, la
         rhoinput: Timeseries of inner boundary density (optional, for compressible solver)
         tempinput: Timeseries of inner boundary temperature (optional, for compressible solver)
         compressible: Boolean flag indicating if compressible solver is being used
-    Returns: 
+    Returns:
         v: vinput with CME speeds added
         isincme: Boolean time series of CME occurrence at inner boundary
         rho: rhoinput with CME densities added (if compressible=True)
@@ -3906,46 +4428,47 @@ def add_cmes_to_input_series(vinput, model_time, lon, r_boundary, cme_params, la
     n_cme = cme_params.shape[0]
     v = vinput.copy()
     isincme = v * 0
-    
+
     # Initialize density and temperature outputs (plain arrays without units)
     if compressible and rhoinput is not None:
         rho = rhoinput.copy()
     else:
         rho = None
-        
+
     if compressible and tempinput is not None:
         temp = tempinput.copy()
     else:
         temp = None
 
     for t, time in enumerate(model_time):
-
-        # Compute boundary speed of each CME at this time. 
+        # Compute boundary speed of each CME at this time.
         # Set boundary to the maximum CME speed at this time.
         if time > 0:
             v_update_cme = np.zeros(n_cme) * np.nan
             rho_update_cme = np.zeros(n_cme) * np.nan
             temp_update_cme = np.zeros(n_cme) * np.nan
-            
+
             for n in range(n_cme):
                 cme = cme_params[n, :]
                 cme_expansion = cme[9]
                 profile_flag = cme[14]  # 0 = square, 1 = sinusoidal
-                
+
                 # Check if this point is within the cone CME
-                iscme, dist_from_nose = _is_in_cme_boundary_(r_boundary, lon, latitude, time, cme)
+                iscme, dist_from_nose = _is_in_cme_boundary_(
+                    r_boundary, lon, latitude, time, cme
+                )
                 if iscme:
                     # Get the unmodified boundary values at this time.
                     v_ambient = vinput[t]
                     rho_ambient_val = 0.0
                     temp_ambient_val = 0.0
-                    
+
                     if compressible:
                         if rhoinput is not None:
                             rho_ambient_val = rhoinput[t]
                         if tempinput is not None:
                             temp_ambient_val = tempinput[t]
-                    
+
                     # Compute modulation factor based on profile type
                     if profile_flag > 0.5:  # sinusoidal profile
                         # Use sine function: 0 at edges (dist=0 or dist=1), 1 at center (dist=0.5)
@@ -3953,28 +4476,30 @@ def add_cmes_to_input_series(vinput, model_time, lon, r_boundary, cme_params, la
                         modulation = np.sin(np.pi * dist_from_nose)
                     else:  # square profile (default)
                         modulation = 1.0
-                    
+
                     # Apply velocity profile
                     if cme_expansion:
                         # use Owens2005 empirical relations
-                        v_cme = cme[4]*(1-dist_from_nose) + 200*dist_from_nose
+                        v_cme = cme[4] * (1 - dist_from_nose) + 200 * dist_from_nose
                     else:
                         v_cme = cme[4]
-                    
+
                     # Interpolate between ambient and CME value using modulation
                     v_update_cme[n] = v_ambient + modulation * (v_cme - v_ambient)
-                    
+
                     # Add CME density and temperature if compressible
                     if compressible:
                         # CME density is at index 12, temperature at index 13 in cme_params
                         rho_cme = cme[12]
                         temp_cme = cme[13]
-                        
+
                         # Apply modulation to density and temperature as well
-                        rho_update_cme[n] = (rho_ambient_val +
-                                             modulation * (rho_cme - rho_ambient_val))
-                        temp_update_cme[n] = (temp_ambient_val +
-                                              modulation * (temp_cme - temp_ambient_val))
+                        rho_update_cme[n] = rho_ambient_val + modulation * (
+                            rho_cme - rho_ambient_val
+                        )
+                        temp_update_cme[n] = temp_ambient_val + modulation * (
+                            temp_cme - temp_ambient_val
+                        )
 
                     # record the CME number
                     isincme[t] = n + 1
@@ -3982,7 +4507,7 @@ def add_cmes_to_input_series(vinput, model_time, lon, r_boundary, cme_params, la
             # See if there are any CMEs
             if not np.all(np.isnan(v_update_cme)):
                 v[t] = np.nanmax(v_update_cme)
-                
+
                 # Update density and temperature for compressible case
                 if compressible and rho is not None:
                     rho[t] = np.nanmax(rho_update_cme)
@@ -3992,8 +4517,7 @@ def add_cmes_to_input_series(vinput, model_time, lon, r_boundary, cme_params, la
     return v, isincme, rho, temp
 
 
-
-@jit(nopython=True, cache=surf_constants()['numba_cache'])
+@jit(nopython=True, cache=surf_constants()["numba_cache"])
 def _upwind_step_(v_up, v_dn, dtdr, alpha, r_accel, rrel):
     """
     Compute the next step in the upwind scheme of Burgers equation with added acceleration of the
@@ -4052,11 +4576,11 @@ def _upwind_step_pui_(v_up, v_dn, dtdr, alpha, r_accel, rrel, rgrid):
     return v_up_next
 
 
-@jit(nopython=True, cache=surf_constants()['numba_cache'])
+@jit(nopython=True, cache=surf_constants()["numba_cache"])
 def _is_in_cme_boundary_(r_boundary, lon, lat, time, cme_params):
     """
     Check whether a given lat, lon point on the inner boundary is within a given CME.
-    Returns the fraction of the distance between nose and tail, which can be used to 
+    Returns the fraction of the distance between nose and tail, which can be used to
     produce a declining speed profile mimicking expansion
     Args:
         r_boundary: Height of model inner boundary.
@@ -4077,21 +4601,23 @@ def _is_in_cme_boundary_(r_boundary, lon, lat, time, cme_params):
     cme_thickness = cme_params[7]
     cme_fixed_duration = cme_params[10]
     fixed_duration = cme_params[11]
-    
+
     # change the cme speed so that it produces the correct pulse duration
     if cme_fixed_duration:
-        cme_v = (cme_radius*2 + cme_thickness)/fixed_duration
+        cme_v = (cme_radius * 2 + cme_thickness) / fixed_duration
 
     isincme = False
     dist_from_nose = 0.0
 
     # Compute y, the height of CME nose above the surface
     y = cme_v * (time - cme_t_launch)
-    
+
     # compute x, the radius of the cme currently threading the inner boundary
     if (y >= 0) & (y < cme_radius):
         # this is the front hemisphere of the spherical CME
-        x = np.sqrt(y * (2 * cme_radius - y))  # compute x, the longitude to nose distance
+        x = np.sqrt(
+            y * (2 * cme_radius - y)
+        )  # compute x, the longitude to nose distance
     elif (y >= (cme_radius + cme_thickness)) & (y <= (2 * cme_radius + cme_thickness)):
         # this is the back hemisphere of the spherical CME
         y = y - cme_thickness
@@ -4102,22 +4628,24 @@ def _is_in_cme_boundary_(r_boundary, lon, lat, time, cme_params):
     else:
         # the CME is not threading the inner boundary
         return False, dist_from_nose
-            
+
     # convert x back to an angular width
     ang_width = np.arctan(x / r_boundary)
-    
+
     # compute the angle between the given point and the CME centre
     delta_long = lon - cme_lon
     # Calculate the central angle between the reference point and the cme centroid
     # using the spherical law of cosines
-    central_angle = np.arccos(np.sin(lat) * np.sin(cme_lat) + 
-                              np.cos(lat) * np.cos(cme_lat) * np.cos(delta_long))
+    central_angle = np.arccos(
+        np.sin(lat) * np.sin(cme_lat)
+        + np.cos(lat) * np.cos(cme_lat) * np.cos(delta_long)
+    )
 
     if central_angle <= ang_width:
         isincme = True
         # also compute the fractional distance from nose to tail
         r_of_nose = cme_v * (time - cme_t_launch)
-        nose_to_tail_r = (2 * cme_radius + cme_thickness)
+        nose_to_tail_r = 2 * cme_radius + cme_thickness
         dist_from_nose = r_of_nose / nose_to_tail_r
 
     return isincme, dist_from_nose
@@ -4139,205 +4667,246 @@ def load_SURF_run(filepath):
     # Parse each unit string once; the CME coordinates repeat the same few units many times.
     unit = functools.lru_cache(maxsize=None)(u.Unit)
 
-    with h5py.File(filepath, 'r') as data:
-
-        cr_num = np.int32(data['cr_num'])
-        cr_lon_init = data['cr_lon_init'][()] * unit(data['cr_lon_init'].attrs['unit'])
-        simtime = data['simtime'][()] * unit(data['simtime'].attrs['unit'])
+    with h5py.File(filepath, "r") as data:
+        cr_num = np.int32(data["cr_num"])
+        cr_lon_init = data["cr_lon_init"][()] * unit(data["cr_lon_init"].attrs["unit"])
+        simtime = data["simtime"][()] * unit(data["simtime"].attrs["unit"])
         simtime = simtime.to(u.day)
-        dt_scale = data['dt_scale'][()]
-        v_boundary = data['_v_boundary_init_'][()] * unit(data['_v_boundary_init_'].attrs['unit'])
-        r = data['r'][()] * unit(data['r'].attrs['unit'])
-        dr = data['dr'][()] * unit(data['dr'].attrs['unit'])
-        v_max = data['v_max'][()] * unit(data['v_max'].attrs['unit'])
-        lon = data['lon'][()] * unit(data['lon'].attrs['unit'])
-        lat = data['latitude'][()] * unit(data['latitude'].attrs['unit'])
+        dt_scale = data["dt_scale"][()]
+        v_boundary = data["_v_boundary_init_"][()] * unit(
+            data["_v_boundary_init_"].attrs["unit"]
+        )
+        r = data["r"][()] * unit(data["r"].attrs["unit"])
+        dr = data["dr"][()] * unit(data["dr"].attrs["unit"])
+        v_max = data["v_max"][()] * unit(data["v_max"].attrs["unit"])
+        lon = data["lon"][()] * unit(data["lon"].attrs["unit"])
+        lat = data["latitude"][()] * unit(data["latitude"].attrs["unit"])
         nlon = lon.size
-        if 'nlon_full' in data:
-            nlon_full = int(data['nlon_full'][()])
-        elif 'nlong' in data:
-            nlon_full = int(data['nlong'][()])
+        if "nlon_full" in data:
+            nlon_full = int(data["nlon_full"][()])
+        elif "nlong" in data:
+            nlon_full = int(data["nlong"][()])
         else:
             nlon_full = len(v_boundary)
-        frame = data['frame'][()].decode("utf-8")
-        track_cmes = bool(data['track_cmes'][()])
-        track_b = bool(data['track_b'][()])
-        track_streak = bool(data['track_streak'][()])
-        
+        frame = data["frame"][()].decode("utf-8")
+        track_cmes = bool(data["track_cmes"][()])
+        track_b = bool(data["track_b"][()])
+        track_streak = bool(data["track_streak"][()])
+
         # Load compressible flag if it exists (for backward compatibility with older saved files)
-        compressible = bool(data['compressible'][()]) if 'compressible' in data else False
-        
+        compressible = (
+            bool(data["compressible"][()]) if "compressible" in data else False
+        )
+
         # Load solver if it exists (for backward compatibility with older saved files)
-        loaded_solver = data['solver'][()].decode("utf-8") if 'solver' in data else 'huxt'
+        loaded_solver = (
+            data["solver"][()].decode("utf-8") if "solver" in data else "huxt"
+        )
         legacy_solver_map = {
-            'upwind': 'huxt',
-            'hllc': 'hydro',
-            'hllc-plm-rk2': 'hydro',
-            'hllc-pcm': 'hydro-pcm',
-            'cgf': 'hydro',
+            "upwind": "huxt",
+            "hllc": "hydro",
+            "hllc-plm-rk2": "hydro",
+            "hllc-pcm": "hydro-pcm",
+            "cgf": "hydro",
         }
         solver = legacy_solver_map.get(loaded_solver, loaded_solver)
-        gamma = float(data['gamma'][()]) if 'gamma' in data else 1.5
+        gamma = float(data["gamma"][()]) if "gamma" in data else 1.5
 
         if track_b:
-            b_boundary = data['_b_boundary_init_'][()]
-            b_boundary_lons = (data['b_boundary_lons'][()] *
-                               unit(data['b_boundary_lons'].attrs['unit']))
+            b_boundary = data["_b_boundary_init_"][()]
+            b_boundary_lons = data["b_boundary_lons"][()] * unit(
+                data["b_boundary_lons"].attrs["unit"]
+            )
 
         # Load compressible boundaries if they exist (for backward compatibility with older files)
         if compressible:
-            if '_rho_boundary_init_' in data:
-                rho_boundary = data['_rho_boundary_init_'][()]
-                rho_boundary_lons = (data['rho_boundary_lons'][()] *
-                                     unit(data['rho_boundary_lons'].attrs['unit']))
+            if "_rho_boundary_init_" in data:
+                rho_boundary = data["_rho_boundary_init_"][()]
+                rho_boundary_lons = data["rho_boundary_lons"][()] * unit(
+                    data["rho_boundary_lons"].attrs["unit"]
+                )
             else:
                 rho_boundary = np.nan
-                
-            if '_temp_boundary_init_' in data:
-                temp_boundary = data['_temp_boundary_init_'][()]
-                temp_boundary_lons = (data['temp_boundary_lons'][()] *
-                                      unit(data['temp_boundary_lons'].attrs['unit']))
+
+            if "_temp_boundary_init_" in data:
+                temp_boundary = data["_temp_boundary_init_"][()]
+                temp_boundary_lons = data["temp_boundary_lons"][()] * unit(
+                    data["temp_boundary_lons"].attrs["unit"]
+                )
             else:
                 temp_boundary = np.nan
 
         # Create the model class
         # Build kwargs for constructor based on what's available
         constructor_kwargs = {
-            'v_boundary': v_boundary,
-            'cr_num': cr_num,
-            'cr_lon_init': cr_lon_init,
-            'r_min': r.min(),
-            'r_max': r.max(),
-            'simtime': simtime,
-            'dt_scale': dt_scale,
-            'latitude': lat,
-            'frame': frame,
-            'track_cmes': track_cmes,
-            'solver': solver,
-            'gamma': gamma,
-            'nlon': nlon_full,
-            'dr': dr,
-            'v_max': v_max
+            "v_boundary": v_boundary,
+            "cr_num": cr_num,
+            "cr_lon_init": cr_lon_init,
+            "r_min": r.min(),
+            "r_max": r.max(),
+            "simtime": simtime,
+            "dt_scale": dt_scale,
+            "latitude": lat,
+            "frame": frame,
+            "track_cmes": track_cmes,
+            "solver": solver,
+            "gamma": gamma,
+            "nlon": nlon_full,
+            "dr": dr,
+            "v_max": v_max,
         }
-        
+
         if track_b:
-            constructor_kwargs['b_boundary'] = b_boundary
-            
+            constructor_kwargs["b_boundary"] = b_boundary
+
         if compressible:
             # Note: compressible boundaries are provided but model doesn't have a compressible flag
             # They will be handled after model creation
-            if 'rho_boundary' in locals():
-                constructor_kwargs['rho_boundary'] = rho_boundary
-            if 'temp_boundary' in locals():
-                constructor_kwargs['temp_boundary'] = temp_boundary
-        
+            if "rho_boundary" in locals():
+                constructor_kwargs["rho_boundary"] = rho_boundary
+            if "temp_boundary" in locals():
+                constructor_kwargs["temp_boundary"] = temp_boundary
+
         if nlon == 1:
-            constructor_kwargs['lon_out'] = lon
+            constructor_kwargs["lon_out"] = lon
             model = SURF(**constructor_kwargs)
         elif nlon > 1:
-            constructor_kwargs['lon_start'] = lon.min()
-            constructor_kwargs['lon_stop'] = lon.max()
+            constructor_kwargs["lon_start"] = lon.min()
+            constructor_kwargs["lon_stop"] = lon.max()
             model = SURF(**constructor_kwargs)
 
         # Reset the longitudes, as when onlyt a wedge is simulated, it gets confused.
         model.lon = lon
         model.nlon = nlon
 
-        model.v_grid = data['v_grid'][()] << unit(data['v_boundary'].attrs['unit'])
-        model.cme_particles_r = data['cme_particles_r'][()]
-        model.cme_particles_v = data['cme_particles_v'][()]
+        model.v_grid = data["v_grid"][()] << unit(data["v_boundary"].attrs["unit"])
+        model.cme_particles_r = data["cme_particles_r"][()]
+        model.cme_particles_v = data["cme_particles_v"][()]
 
         if track_b:
             model.b_boundary_lons = b_boundary_lons
-            model.b_grid = data['b_grid'][()]
-            model.hcs_particles_r = (data['hcs_particles_r'][()] *
-                                     unit(data['hcs_particles_r'].attrs['unit']))
-        
+            model.b_grid = data["b_grid"][()]
+            model.hcs_particles_r = data["hcs_particles_r"][()] * unit(
+                data["hcs_particles_r"].attrs["unit"]
+            )
+
         if compressible:
-            if '_rho_boundary_init_' in data:
+            if "_rho_boundary_init_" in data:
                 model.rho_boundary_lons = rho_boundary_lons
-            if '_temp_boundary_init_' in data:
+            if "_temp_boundary_init_" in data:
                 model.temp_boundary_lons = temp_boundary_lons
-            
+
             # Load rho_grid and temp_grid if they exist
-            if 'rho_grid' in data:
-                model.rho_grid = data['rho_grid'][()] << unit(data['rho_grid'].attrs['unit'])
-            if 'temp_grid' in data:
-                model.temp_grid = data['temp_grid'][()] << unit(data['temp_grid'].attrs['unit'])
-        
+            if "rho_grid" in data:
+                model.rho_grid = data["rho_grid"][()] << unit(
+                    data["rho_grid"].attrs["unit"]
+                )
+            if "temp_grid" in data:
+                model.temp_grid = data["temp_grid"][()] << unit(
+                    data["temp_grid"].attrs["unit"]
+                )
+
         if track_streak:
             model.track_streak = track_streak
-            model.streak_particles_r = (data['streak_particles_r'][()] *
-                                        unit(data['streak_particles_r'].attrs['unit']))
-            model.streak_lon_r0 = data['streak_lon_r0'][()]
+            model.streak_particles_r = data["streak_particles_r"][()] * unit(
+                data["streak_particles_r"].attrs["unit"]
+            )
+            model.streak_lon_r0 = data["streak_lon_r0"][()]
 
         # Create list of the ConeCMEs
         cme_list = []
-        all_cmes = data['ConeCMEs']
-        for k in all_cmes.keys():
+        all_cmes = data["ConeCMEs"]
+        for k in all_cmes:
             cme_data = all_cmes[k]
-            t_launch = cme_data['t_launch'][()] * unit(cme_data['t_launch'].attrs['unit'])
-            lon = cme_data['longitude'][()] * unit(cme_data['longitude'].attrs['unit'])
-            lat = cme_data['latitude'][()] * unit(cme_data['latitude'].attrs['unit'])
-            width = cme_data['width'][()] * unit(cme_data['width'].attrs['unit'])
-            thickness = cme_data['thickness'][()] * unit(cme_data['thickness'].attrs['unit'])
-            thickness = thickness.to('solRad')
-            initial_height = (cme_data['initial_height'][()] *
-                              unit(cme_data['initial_height'].attrs['unit']))
-            v = cme_data['v'][()] * unit(cme_data['v'].attrs['unit'])
-            
-            cme_kwargs = dict(t_launch=t_launch, longitude=lon, latitude=lat, v=v, width=width,
-                              thickness=thickness, initial_height=initial_height)
-            # Parameters added in later versions; older files fall back to the defaults
-            if 'cme_expansion' in cme_data:
-                cme_kwargs['cme_expansion'] = bool(cme_data['cme_expansion'][()])
-                cme_kwargs['cme_fixed_duration'] = bool(cme_data['cme_fixed_duration'][()])
-                cme_kwargs['fixed_duration'] = (cme_data['fixed_duration'][()] *
-                                                unit(cme_data['fixed_duration'].attrs['unit']))
-            for key in ('cme_density', 'cme_temperature'):
-                if key in cme_data:
-                    cme_kwargs[key] = cme_data[key][()] * unit(cme_data[key].attrs['unit'])
-            if 'profile_type' in cme_data:
-                cme_kwargs['profile_type'] = cme_data['profile_type'][()].decode("utf-8")
-            cme = ConeCME(**cme_kwargs)
-            
-            cme.frame = cme_data['frame'][()].decode("utf-8")
+            t_launch = cme_data["t_launch"][()] * unit(
+                cme_data["t_launch"].attrs["unit"]
+            )
+            lon = cme_data["longitude"][()] * unit(cme_data["longitude"].attrs["unit"])
+            lat = cme_data["latitude"][()] * unit(cme_data["latitude"].attrs["unit"])
+            width = cme_data["width"][()] * unit(cme_data["width"].attrs["unit"])
+            thickness = cme_data["thickness"][()] * unit(
+                cme_data["thickness"].attrs["unit"]
+            )
+            thickness = thickness.to("solRad")
+            initial_height = cme_data["initial_height"][()] * unit(
+                cme_data["initial_height"].attrs["unit"]
+            )
+            v = cme_data["v"][()] * unit(cme_data["v"].attrs["unit"])
 
-            label = cme_data['label'][()].decode("utf-8")
-            if label == 'None':
+            cme_kwargs = {
+                "t_launch": t_launch,
+                "longitude": lon,
+                "latitude": lat,
+                "v": v,
+                "width": width,
+                "thickness": thickness,
+                "initial_height": initial_height,
+            }
+
+            # Parameters added in later versions; older files fall back to the defaults
+            if "cme_expansion" in cme_data:
+                cme_kwargs["cme_expansion"] = bool(cme_data["cme_expansion"][()])
+                cme_kwargs["cme_fixed_duration"] = bool(
+                    cme_data["cme_fixed_duration"][()]
+                )
+                cme_kwargs["fixed_duration"] = cme_data["fixed_duration"][()] * unit(
+                    cme_data["fixed_duration"].attrs["unit"]
+                )
+            for key in ("cme_density", "cme_temperature"):
+                if key in cme_data:
+                    cme_kwargs[key] = cme_data[key][()] * unit(
+                        cme_data[key].attrs["unit"]
+                    )
+            if "profile_type" in cme_data:
+                cme_kwargs["profile_type"] = cme_data["profile_type"][()].decode(
+                    "utf-8"
+                )
+            cme = ConeCME(**cme_kwargs)
+
+            cme.frame = cme_data["frame"][()].decode("utf-8")
+
+            label = cme_data["label"][()].decode("utf-8")
+            if label == "None":
                 cme.label = None
             else:
                 cme.label = label
 
             # Now sort out coordinates.
             # Use the same dictionary structure as defined in ConeCME._track_
-            coords_group = cme_data['coords']
-            coords_data = {j: {'time': np.array([]),
-                               'model_time': np.array([]) * u.s,
-                               'lon': np.array([]) * model.lon.unit,
-                               'r': np.array([]) * u.km,
-                               'lat': np.array([]) * u.rad,
-                               'v': np.array([]) * (u.km / u.s)}
-                           for j in range(len(coords_group))}
+            coords_group = cme_data["coords"]
+            coords_data = {
+                j: {
+                    "time": empty_array,
+                    "model_time": empty_array * u.s,
+                    "lon": empty_array * model.lon.unit,
+                    "r": empty_array * u.km,
+                    "lat": empty_array * u.rad,
+                    "v": empty_array * v_unit,
+                }
+                for j in range(len(coords_group))
+            }
 
             # Parse all the coordinate times at once; one Time per entry is slow.
             time_keys = list(coords_group.keys())
             if time_keys:
-                times_out = Time([coords_group[key]['time'][()] for key in time_keys],
-                                 format="isot")
-                times_out.format = 'jd'
+                times_out = Time(
+                    [coords_group[key]["time"][()] for key in time_keys], format="isot"
+                )
+                times_out.format = "jd"
             for i_key, time_key in enumerate(time_keys):
                 pos = coords_group[time_key]
                 t = int(time_key.split("_")[2])
-                coords_data[t]['time'] = times_out[i_key]
-                coords_data[t]['model_time'] = (pos['model_time'][()] *
-                                                unit(pos['model_time'].attrs['unit']))
-                coords_data[t]['lon'] = pos['lon'][()] * unit(pos['lon'].attrs['unit'])
-                coords_data[t]['r'] = pos['r'][()] * unit(pos['r'].attrs['unit'])
-                coords_data[t]['v'] = pos['v'][()] * unit(pos['v'].attrs['unit'])
-                coords_data[t]['lat'] = pos['lat'][()] * unit(pos['lat'].attrs['unit'])
-                coords_data[t]['front_id'] = (pos['front_id'][()] *
-                                              unit(pos['front_id'].attrs['unit']))
+                coords_data[t]["time"] = times_out[i_key]
+                coords_data[t]["model_time"] = pos["model_time"][()] * unit(
+                    pos["model_time"].attrs["unit"]
+                )
+                coords_data[t]["lon"] = pos["lon"][()] * unit(pos["lon"].attrs["unit"])
+                coords_data[t]["r"] = pos["r"][()] * unit(pos["r"].attrs["unit"])
+                coords_data[t]["v"] = pos["v"][()] * unit(pos["v"].attrs["unit"])
+                coords_data[t]["lat"] = pos["lat"][()] * unit(pos["lat"].attrs["unit"])
+                coords_data[t]["front_id"] = pos["front_id"][()] * unit(
+                    pos["front_id"].attrs["unit"]
+                )
 
             cme.coords = coords_data
             cme_list.append(cme)
@@ -4348,7 +4917,7 @@ def load_SURF_run(filepath):
     return model, cme_list
 
 
-@jit(nopython=True, cache=surf_constants()['numba_cache'])
+@jit(nopython=True, cache=surf_constants()["numba_cache"])
 def _hcs_radial_index(r_hcs, r_grid, dr):
     """
     Return the radial grid index of an HCS crossing. This is the first minimum of
@@ -4364,16 +4933,18 @@ def _hcs_radial_index(r_hcs, r_grid, dr):
     nr = r_grid.size
     k = int(min(max((r_hcs + dr / 2 - r_grid[0]) / dr, 0.0), nr - 1.0))
     # step outwards to the end of the minimum, then back to its first point
-    while k < nr - 1 and (abs(r_hcs - r_grid[k + 1] + dr / 2)
-                          <= abs(r_hcs - r_grid[k] + dr / 2)):
+    while k < nr - 1 and (
+        abs(r_hcs - r_grid[k + 1] + dr / 2) <= abs(r_hcs - r_grid[k] + dr / 2)
+    ):
         k += 1
-    while k > 0 and (abs(r_hcs - r_grid[k - 1] + dr / 2)
-                     <= abs(r_hcs - r_grid[k] + dr / 2)):
+    while k > 0 and (
+        abs(r_hcs - r_grid[k - 1] + dr / 2) <= abs(r_hcs - r_grid[k] + dr / 2)
+    ):
         k -= 1
     return k
 
 
-@jit(nopython=True, cache=surf_constants()['numba_cache'])
+@jit(nopython=True, cache=surf_constants()["numba_cache"])
 def bgrid_from_hcs(hcs_particles_r, input_b_ts, model_time, time_out, r_grid, lons):
     """
     Create the b polarity grid from the tracked HCS positions
@@ -4394,7 +4965,7 @@ def bgrid_from_hcs(hcs_particles_r, input_b_ts, model_time, time_out, r_grid, lo
     dr = r_grid[1] - r_grid[0]
 
     bgrid = np.empty((nt, nr, nlon))
-    for t in range(0, nt):
+    for t in range(nt):
         # find the closest input time to the current snapshot time
         id_t = np.argmin(np.abs(model_time - time_out[t]))
 
