@@ -4506,13 +4506,18 @@ def add_cmes_to_input_series(
 
             # See if there are any CMEs
             if not np.all(np.isnan(v_update_cme)):
-                v[t] = np.nanmax(v_update_cme)
-
-                # Update density and temperature for compressible case
+                id_max = np.nanargmax(v_update_cme)
+                v[t] = v_update_cme[id_max]
                 if compressible and rho is not None:
-                    rho[t] = np.nanmax(rho_update_cme)
+                    if np.isfinite(rho_update_cme[id_max]):
+                        rho[t] = rho_update_cme[id_max]
+                    else:
+                        raise ValueError("Cannot set CME density in time series as is nan")
                 if compressible and temp is not None:
-                    temp[t] = np.nanmax(temp_update_cme)
+                    if np.isfinite(temp_update_cme[id_max]):
+                        temp[t] = temp_update_cme[id_max]
+                    else:
+                        raise ValueError("Cannot set CME temperature in time series as is nan")
 
     return v, isincme, rho, temp
 
