@@ -1000,7 +1000,7 @@ def get_WSA_long_profile(filepath, lat=0.0 * u.deg):
     if not filepath.is_file():
         raise FileNotFoundError(f"WSA file {filepath} does not exist")
 
-    if np.abs(lat.to(u.deg).value) > 90.0 * u.deg.value:
+    if np.abs(lat.to(u.deg).value) > 90.0:
         raise ValueError("Latitude must be between -90 and 90 degrees")
 
     vr_map, lon_map, lat_map, _, _, _, _ = get_WSA_maps(filepath)
@@ -1036,7 +1036,7 @@ def get_WSA_br_long_profile(filepath, lat=0.0 * u.deg):
     if not filepath.is_file():
         raise FileNotFoundError(f"WSA file {filepath} does not exist")
 
-    if np.abs(lat.to(u.deg).value) > 90.0 * u.deg.value:
+    if np.abs(lat.to(u.deg).value) > 90.0:
         raise ValueError("Latitude must be between -90 and 90 degrees")
 
     _, lon_map, lat_map, br_map, _, _, _ = get_WSA_maps(filepath)
@@ -1070,7 +1070,7 @@ def get_PFSS_long_profile(filepath, lat=0.0 * u.deg):
     if not filepath.is_file():
         raise FileNotFoundError(f"PFSS file {filepath} does not exist")
 
-    if np.abs(lat.to(u.deg).value) > 90.0 * u.deg.value:
+    if np.abs(lat.to(u.deg).value) > 90.0:
         raise ValueError("Latitude must be between -90 and 90 degrees")
 
     vr_map, lon_map, lat_map, _, _, _ = get_PFSS_maps(filepath)
@@ -1183,7 +1183,7 @@ def get_CorTom_long_profile(filepath, lat=0.0 * u.deg):
     if not filepath.is_file():
         raise FileNotFoundError(f"CorTom file {filepath} does not exist")
 
-    if np.abs(lat.to(u.deg).value) > 90.0 * u.deg.value:
+    if np.abs(lat.to(u.deg).value) > 90.0:
         raise ValueError("Latitude must be between -90 and 90 degrees")
 
     vr_map, lon_map, lat_map = get_CorTom_vr_map(filepath)
@@ -1558,7 +1558,7 @@ def set_time_dependent_boundary(
     one from the synodic or sidereal rotation of static coronal structure.
 
     Args:
-        vgrid_carr: input solar wind speed as a function of Carrington longitude and time
+        vgrid_Carr: input solar wind speed as a function of Carrington longitude and time
         time_grid: time steps (in MJD) of vgrid_carr
         starttime: Datetime giving the start of the SURF run.
         simtime: Duration of the SURF run.
@@ -1570,7 +1570,9 @@ def set_time_dependent_boundary(
         lon_out: Longitude for single 1-d run. Frame will be synodic
         lon_start: Longitude of one edge of the longitudinal domain.
         lon_stop: Longitude of the other edge of the longitudinal domain.
-        bgrid_carr: input magnetic polarity as a function of Carrington longitude and time
+        bgrid_Carr: input magnetic polarity as a function of Carrington longitude and time
+        rhogrid_Carr: input density as a function of Carrington longitude and time
+        tempgrid_Carr: input temperature as a function of Carrington longitude and time
         track_cmes: Bool, whether to track CMEs through the simulation.
         solver: Numerical solver. Add the '-pui' suffix to enable gradual pick-up ion deceleration
                 from 1 AU (for example, 'huxt-pui' or 'hydro-pui').
