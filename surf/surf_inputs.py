@@ -8,49 +8,54 @@ import copy
 import datetime
 import json
 import os
-from pathlib import Path
 import pickle
 import re
 import ssl
 import urllib
 import urllib.parse
+from pathlib import Path
 from urllib.request import urlopen
+
 # Suppress SSL warnings for unverified HTTPS requests
 import urllib3
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-from appdirs import user_data_dir
 import astropy.units as u
-from astropy.io import fits
-from astropy.time import Time
 import h5py
-from netCDF4 import Dataset as NC4Dataset
 import numpy as np
 import pandas as pd
 import requests
-from scipy.io import netcdf_file, readsav
+from appdirs import user_data_dir
+from astropy.io import fits
+from astropy.time import Time
+from netCDF4 import Dataset as NC4Dataset
 from scipy import interpolate
+from scipy.io import netcdf_file, readsav
 from sunpy.coordinates import sun
 
 from surf import surf as s
 from surf.surf import zerototwopi
 
+
 def convert_hdf4_to_hdf5(hdf4_path, hdf5_path):
     """
-    Convert HDF4 file to HDF5 format using netCDF4 (with HDF4 support from conda) 
+    Convert HDF4 file to HDF5 format using netCDF4 (with HDF4 support from conda)
     to read and h5py to write.
-    
+
     Args:
         hdf4_path: Path to the input HDF4 file
         hdf5_path: Path to the output HDF5 file
     """
     try:
-        with NC4Dataset(str(hdf4_path), 'r') as hdf4:
-            with h5py.File(str(hdf5_path), 'w') as hdf5:
-                # Copy all variables
-                for var_name in hdf4.variables:
-                    data = hdf4.variables[var_name][:]
-                    hdf5.create_dataset(var_name, data=data)
+        with (
+            NC4Dataset(str(hdf4_path), "r") as hdf4,
+            h5py.File(str(hdf5_path), "w") as hdf5,
+        ):
+            # Copy all variables
+            for var_name in hdf4.variables:
+                data = hdf4.variables[var_name][:]
+                hdf5.create_dataset(var_name, data=data)
         return True
     except (ImportError, OSError):
         print("Warning: netCDF4 with HDF4 support not available for conversion.")
@@ -60,16 +65,18 @@ def convert_hdf4_to_hdf5(hdf4_path, hdf5_path):
 
 def get_data_dir():
     """Return the directory used for downloaded boundary-condition data."""
-    data_dir = Path(user_data_dir("surf", "")) / "data" / 'boundary_conditions'
+    data_dir = Path(user_data_dir("surf", "")) / "data" / "boundary_conditions"
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
 
 
-def get_MAS_boundary_conditions(cr=np.nan, observatory='', runtype='', runnumber='', masres=''):
+def get_MAS_boundary_conditions(
+    cr=np.nan, observatory="", runtype="", runnumber="", masres=""
+):
     """
     A function to grab the solar wind speed (Vr) and radial magnetic field (Br) boundary conditions
     from MHDweb. An order of preference for observatories is given in the function.
-    Checks first if the data already exists in the HUXt boundary condition folder.
+    Checks first if the data already exists in the SURF boundary condition folder.
 
     Args:
         cr: Integer Carrington rotation number
@@ -91,66 +98,71 @@ def get_MAS_boundary_conditions(cr=np.nan, observatory='', runtype='', runnumber
     # The order of preference for different MAS run results
     overwrite = False
     if not masres:
-        masres_order = ['high', 'medium']
+        masres_order = ["high", "medium"]
     else:
         masres_order = [str(masres)]
         overwrite = True  # overwrite what's already downloaded
 
     if not observatory:
-        observatories_order = ['hmi', 'mdi', 'solis', 'gong', 'kpo', 'mwo', 'wso']
+        observatories_order = ["hmi", "mdi", "solis", "gong", "kpo", "mwo", "wso"]
     else:
         observatories_order = [str(observatory)]
         overwrite = True  # overwrite what's already downloaded
 
     if not runtype:
-        runtype_order = ['mast', 'masp', 'mas']
+        runtype_order = ["mast", "masp", "mas"]
     else:
         runtype_order = [str(runtype)]
         overwrite = True
 
     if not runnumber:
-        runnumber_order = ['0201', '0101']
+        runnumber_order = ["0201", "0101"]
     else:
         runnumber_order = [str(runnumber)]
         overwrite = True
 
-    # Get the local HUXt boundary condition directory
+    # Get the local SURF boundary condition directory
     boundary_dir = get_data_dir()
 
     # Example URL:
     # https://www.predsci.com/data/runs/cr2010-medium/mdi_mas_mas_std_0101/helio/br_r0.hdf
-    heliomas_url_front = 'https://www.predsci.com/data/runs/cr'
-    heliomas_url_end = '_r0.hdf'
+    heliomas_url_front = "https://www.predsci.com/data/runs/cr"
+    heliomas_url_end = "_r0.hdf"
 
-    vrfilename = 'HelioMAS_CR' + str(int(cr)) + '_vr' + heliomas_url_end
-    brfilename = 'HelioMAS_CR' + str(int(cr)) + '_br' + heliomas_url_end
-    vrfilename_h5 = 'HelioMAS_CR' + str(int(cr)) + '_vr_r0.h5'
-    brfilename_h5 = 'HelioMAS_CR' + str(int(cr)) + '_br_r0.h5'
+    vrfilename = "HelioMAS_CR" + str(int(cr)) + "_vr" + heliomas_url_end
+    brfilename = "HelioMAS_CR" + str(int(cr)) + "_br" + heliomas_url_end
+    vrfilename_h5 = "HelioMAS_CR" + str(int(cr)) + "_vr_r0.h5"
+    brfilename_h5 = "HelioMAS_CR" + str(int(cr)) + "_br_r0.h5"
 
     brfilepath = boundary_dir.joinpath(brfilename)
     vrfilepath = boundary_dir.joinpath(vrfilename)
     brfilepath_h5 = boundary_dir.joinpath(brfilename_h5)
     vrfilepath_h5 = boundary_dir.joinpath(vrfilename_h5)
-    
+
     # Check if HDF5 files already exist
     if brfilepath_h5.exists() and vrfilepath_h5.exists() and not overwrite:
-        print('HDF5 files already exist for CR' + str(int(cr)))
+        print("HDF5 files already exist for CR" + str(int(cr)))
         return 0
-    
+
     # Check if HDF4 files exist and convert them
     if brfilepath.exists() and vrfilepath.exists() and not overwrite:
-        print('Converting existing HDF4 files to HDF5 for CR' + str(int(cr)))
+        print("Converting existing HDF4 files to HDF5 for CR" + str(int(cr)))
         ok_br = convert_hdf4_to_hdf5(brfilepath, brfilepath_h5)
         ok_vr = convert_hdf4_to_hdf5(vrfilepath, vrfilepath_h5)
         if not (ok_br and ok_vr):
-            print('HDF4 to HDF5 conversion failed. Install netCDF4 with HDF4 support:'
-                  ' conda install -c conda-forge netcdf4')
+            print(
+                "HDF4 to HDF5 conversion failed. Install netCDF4 with HDF4 support:"
+                " conda install -c conda-forge netcdf4"
+            )
             return -1
         return 0
-    
-    # Need to download files
-    if brfilepath_h5.exists() is False or vrfilepath_h5.exists() is False or overwrite is True:
 
+    # Need to download files
+    if (
+        brfilepath_h5.exists() is False
+        or vrfilepath_h5.exists() is False
+        or overwrite is True
+    ):
         # Search MHDweb for a HelioMAS run, in order of preference
         foundfile = False
         urlbase = None
@@ -158,10 +170,20 @@ def get_MAS_boundary_conditions(cr=np.nan, observatory='', runtype='', runnumber
             for masob in observatories_order:
                 for masrun in runtype_order:
                     for masnum in runnumber_order:
-                        urlbase = (heliomas_url_front + str(int(cr)) + '-' +
-                                   res + '/' + masob + '_' +
-                                   masrun + '_mas_std_' + masnum + '/helio/')
-                        url = urlbase + 'br' + heliomas_url_end
+                        urlbase = (
+                            heliomas_url_front
+                            + str(int(cr))
+                            + "-"
+                            + res
+                            + "/"
+                            + masob
+                            + "_"
+                            + masrun
+                            + "_mas_std_"
+                            + masnum
+                            + "/helio/"
+                        )
+                        url = urlbase + "br" + heliomas_url_end
 
                         # See if this br file exists using requests
                         try:
@@ -182,38 +204,40 @@ def get_MAS_boundary_conditions(cr=np.nan, observatory='', runtype='', runnumber
                 break
 
         if foundfile is False:
-            print('No data available for given CR and observatory preferences')
+            print("No data available for given CR and observatory preferences")
             return -1
 
         # Download the vr and br files
         ssl._create_default_https_context = ssl._create_unverified_context
 
-        print('Downloading from: ', urlbase)
+        print("Downloading from: ", urlbase)
         try:
-            urllib.request.urlretrieve(urlbase + 'br' + heliomas_url_end, brfilepath)
-            urllib.request.urlretrieve(urlbase + 'vr' + heliomas_url_end, vrfilepath)
+            urllib.request.urlretrieve(urlbase + "br" + heliomas_url_end, brfilepath)
+            urllib.request.urlretrieve(urlbase + "vr" + heliomas_url_end, vrfilepath)
         except urllib.error.HTTPError as e:
-            print(f'Error downloading files: {e}')
-            print(f'BR URL: {urlbase + "br" + heliomas_url_end}')
-            print(f'VR URL: {urlbase + "vr" + heliomas_url_end}')
+            print(f"Error downloading files: {e}")
+            print(f"BR URL: {urlbase + 'br' + heliomas_url_end}")
+            print(f"VR URL: {urlbase + 'vr' + heliomas_url_end}")
             raise
 
         # Convert HDF4 files to HDF5
-        print('Converting HDF4 files to HDF5...')
+        print("Converting HDF4 files to HDF5...")
         ok_br = convert_hdf4_to_hdf5(brfilepath, brfilepath_h5)
         ok_vr = convert_hdf4_to_hdf5(vrfilepath, vrfilepath_h5)
         if ok_br:
-            print(f'  Converted {brfilename} to {brfilename_h5}')
+            print(f"  Converted {brfilename} to {brfilename_h5}")
         if ok_vr:
-            print(f'  Converted {vrfilename} to {vrfilename_h5}')
+            print(f"  Converted {vrfilename} to {vrfilename_h5}")
         if not (ok_br and ok_vr):
-            print('HDF4 to HDF5 conversion failed. Install netCDF4 with HDF4 support:'
-                  ' conda install -c conda-forge netcdf4')
+            print(
+                "HDF4 to HDF5 conversion failed. Install netCDF4 with HDF4 support:"
+                " conda install -c conda-forge netcdf4"
+            )
             return -1
 
         return 1
     else:
-        print('Files already exist for CR' + str(int(cr)))
+        print("Files already exist for CR" + str(int(cr)))
         return 0
 
 
@@ -235,17 +259,19 @@ def read_MAS_vr_br(cr):
     # Get the boundary condition directory
     boundary_dir = get_data_dir()
     # Create the filenames (HDF5 format)
-    vrfilename = 'HelioMAS_CR' + str(int(cr)) + '_vr_r0.h5'
-    brfilename = 'HelioMAS_CR' + str(int(cr)) + '_br_r0.h5'
+    vrfilename = "HelioMAS_CR" + str(int(cr)) + "_vr_r0.h5"
+    brfilename = "HelioMAS_CR" + str(int(cr)) + "_br_r0.h5"
 
     filepath = boundary_dir.joinpath(vrfilename)
     if not filepath.exists():
-        raise FileNotFoundError(f"HDF5 file not found: {filepath}. Run get_MAS_boundary_conditions().")
+        raise FileNotFoundError(
+            f"HDF5 file not found: {filepath}. Run get_MAS_boundary_conditions()."
+        )
 
-    with h5py.File(str(filepath), 'r') as file:
-        mas_vr_xa = np.array(file['fakeDim0'][:])
-        mas_vr_xm = np.array(file['fakeDim1'][:])
-        mas_vr = np.array(file['Data-Set-2'][:])
+    with h5py.File(str(filepath), "r") as file:
+        mas_vr_xa = np.array(file["fakeDim0"][:])
+        mas_vr_xm = np.array(file["fakeDim1"][:])
+        mas_vr = np.array(file["Data-Set-2"][:])
 
     # Convert from model to physicsal units
     mas_vr = mas_vr * 481.0 * (u.km / u.s)
@@ -254,12 +280,14 @@ def read_MAS_vr_br(cr):
 
     filepath = boundary_dir.joinpath(brfilename)
     if not filepath.exists():
-        raise FileNotFoundError(f"HDF5 file not found: {filepath}. Run get_MAS_boundary_conditions().")
+        raise FileNotFoundError(
+            f"HDF5 file not found: {filepath}. Run get_MAS_boundary_conditions()."
+        )
 
-    with h5py.File(str(filepath), 'r') as file:
-        mas_br_xa = np.array(file['fakeDim0'][:])
-        mas_br_xm = np.array(file['fakeDim1'][:])
-        mas_br = np.array(file['Data-Set-2'][:])
+    with h5py.File(str(filepath), "r") as file:
+        mas_br_xa = np.array(file["fakeDim0"][:])
+        mas_br_xm = np.array(file["fakeDim1"][:])
+        mas_br = np.array(file["Data-Set-2"][:])
 
     mas_br_xa = mas_br_xa * u.rad
     mas_br_xm = mas_br_xm * u.rad
@@ -270,7 +298,7 @@ def read_MAS_vr_br(cr):
 def get_MAS_long_profile(cr, lat=0.0 * u.deg):
     """
     Function to download, read and process MAS output to provide a longitude profile at a specified
-    latitude of the solar wind speed for use as boundary conditions in HUXt.
+    latitude of the solar wind speed for use as boundary conditions in SURF.
 
     Args:
         cr: Integer Carrington rotation number
@@ -279,7 +307,7 @@ def get_MAS_long_profile(cr, lat=0.0 * u.deg):
 
     Returns:
         vr_in: Solar wind speed as a function of Carrington longitude at the solar equator.
-               Interpolated to HUXt longitudinal resolution. np.array (NDIM = 1) in units of km/s
+               Interpolated to SURF longitudinal resolution. np.array (NDIM = 1) in units of km/s
     """
     if cr < 0 | np.isnan(cr):
         raise ValueError(f"{cr} is an invalid Carrington rotation number")
@@ -300,7 +328,7 @@ def get_MAS_long_profile(cr, lat=0.0 * u.deg):
 
     # Extract the value at the given latitude
     vr = np.ones(len(mas_vr_xa))
-    for i in range(0, len(mas_vr_xa)):
+    for i in range(len(mas_vr_xa)):
         vr[i] = np.interp(ang_from_north_pole, mas_vr_xm.value, mas_vr[i][:].value)
 
     return vr * (u.km / u.s)
@@ -309,7 +337,7 @@ def get_MAS_long_profile(cr, lat=0.0 * u.deg):
 def get_MAS_br_long_profile(cr, lat=0.0 * u.deg):
     """
     Function to download, read and process MAS output to provide a longitude profile at a specified
-    latitude of the Br for use as boundary conditions in HUXt.
+    latitude of the Br for use as boundary conditions in SURF.
 
     Args:
         cr: Integer Carrington rotation number
@@ -318,7 +346,7 @@ def get_MAS_br_long_profile(cr, lat=0.0 * u.deg):
 
     Returns:
         br_in: Br as a function of Carrington longitude at the solar equator.
-               Interpolated to HUXt longitudinal resolution. np.array (NDIM = 1)
+               Interpolated to SURF longitudinal resolution. np.array (NDIM = 1)
     """
     if cr < 0 | np.isnan(cr):
         raise ValueError(f"{cr} is an invalid Carrington rotation number")
@@ -339,7 +367,7 @@ def get_MAS_br_long_profile(cr, lat=0.0 * u.deg):
 
     # Extract the value at the given latitude
     br = np.ones(len(mas_br_xa))
-    for i in range(0, len(mas_br_xa)):
+    for i in range(len(mas_br_xa)):
         br[i] = np.interp(ang_from_N_pole, mas_br_xm.value, mas_br[i][:])
 
     return br
@@ -347,9 +375,9 @@ def get_MAS_br_long_profile(cr, lat=0.0 * u.deg):
 
 def get_MAS_vr_map(cr):
     """
-    A function to download, read and process MAS output to provide HUXt boundary conditions as
+    A function to download, read and process MAS output to provide SURF boundary conditions as
     lat-long maps, along with the angle from the equator for the maps.
-    Maps returned in native resolution, not HUXt resolution.
+    Maps returned in native resolution, not SURF resolution.
 
     Args:
         cr: Integer, Carrington rotation number
@@ -388,9 +416,9 @@ def get_MAS_vr_map(cr):
 
 def get_MAS_br_map(cr):
     """
-    A function to download, read and process MAS output to provide HUXt boundary conditions as
+    A function to download, read and process MAS output to provide SURF boundary conditions as
     lat-long maps, along with the angle from the equator for the maps.
-    Maps returned in native resolution, not HUXt resolution.
+    Maps returned in native resolution, not SURF resolution.
 
     Args:
         cr: Integer, Carrington rotation number
@@ -427,7 +455,6 @@ def get_MAS_br_map(cr):
     return br_map.T, br_longs, br_lats
 
 
-
 def map_v_inwards(v_orig, r_orig, lon_orig, r_new):
     """
     Function to map v from r_orig (in rs) to r_inner (in rs) accounting for residual
@@ -447,9 +474,11 @@ def map_v_inwards(v_orig, r_orig, lon_orig, r_new):
 
     # Get the acceleration parameters
     constants = s.surf_constants()
-    alpha = constants['alpha']  # Scale parameter for residual SW acceleration
-    r_h = constants['r_accel'].to(u.km).value  # Spatial scale parameter for SW acceleration
-    synodic_period = constants['synodic_period'].to(u.s).value
+    alpha = constants["alpha"]  # Scale parameter for residual SW acceleration
+    r_h = (
+        constants["r_accel"].to(u.km).value
+    )  # Spatial scale parameter for SW acceleration
+    synodic_period = constants["synodic_period"].to(u.s).value
     r_orig = r_orig.to(u.km).value
     r_new = r_new.to(u.km).value
     r_0 = (30 * u.solRad).to(u.km).value
@@ -463,12 +492,16 @@ def map_v_inwards(v_orig, r_orig, lon_orig, r_new):
     # Compute the transit time from the new to old inner boundary heights
     # (i.e., integrate equations 3 and 4 wrt to r)
     a = v0 + alpha * v0
-    term1 = r_h * np.log(a * np.exp(r_orig / r_h) - alpha * v0 * np.exp(r_new / r_h)) / a
+    term1 = (
+        r_h * np.log(a * np.exp(r_orig / r_h) - alpha * v0 * np.exp(r_new / r_h)) / a
+    )
     term2 = r_h * np.log(a * np.exp(r_new / r_h) - alpha * v0 * np.exp(r_new / r_h)) / a
     transit_integral = term1 - term2
 
     # Work out the longitudinal shift
-    phi_new = zerototwopi(lon_orig.value + (transit_integral / synodic_period).value * 2 * np.pi)
+    phi_new = zerototwopi(
+        lon_orig.value + (transit_integral / synodic_period).value * 2 * np.pi
+    )
 
     return vnew * (u.km / u.s), phi_new * u.rad
 
@@ -496,32 +529,35 @@ def map_v_inwards_parker(v_orig, r_orig, lon_orig, r_new, gamma=1.5):
     """
 
     constants = s.surf_constants()
-    Tsyn = constants['synodic_period'].to(u.s).value
+    Tsyn = constants["synodic_period"].to(u.s).value
 
     # Get velocity in km/s and radial distances
-    v_kms = v_orig.to((u.km / u.s)).value
+    v_kms = v_orig.to(u.km / u.s).value
     r_orig_rs = r_orig.to(u.solRad).value
     r_orig_km = r_orig.to(u.km).value
     r_new_km = r_new.to(u.km).value
 
     # Get density and temperature at r_orig from 1 AU look-up table
-    n_orig, T_orig = s.get_density_temperature_from_velocity(v_kms, r_orig_rs, gamma=gamma)
+    n_orig, T_orig = s.get_density_temperature_from_velocity(
+        v_kms, r_orig_rs, gamma=gamma
+    )
 
     # Map v, n, T from r_orig to r_new using the Parker nozzle solution
-    v_new, n_new, T_new = s.map_properties_parker(v_orig, r_orig, r_new, n_orig * (u.cm ** -3),
-                                                     T_orig * u.K, gamma=gamma)
+    v_new, n_new, T_new = s.map_properties_parker(
+        v_orig, r_orig, r_new, n_orig * (u.cm**-3), T_orig * u.K, gamma=gamma
+    )
 
     # Compute transit time via numerical integration of dr / v(r) along the Parker profile
     # Optimized approach: vectorize the radial integration
     nsteps = 100
     r_grid_km = np.linspace(r_new_km, r_orig_km, nsteps)
-    
+
     # The JIT-compiled Parker function can handle scalar r_from with array r_to
     # We'll map from r_orig to each point in r_grid_km
     v_kms_arr = np.atleast_1d(v_kms)
     n_orig_arr = np.atleast_1d(n_orig)
     T_orig_arr = np.atleast_1d(T_orig)
-    
+
     # Broadcast arrays for vectorized computation: each velocity gets the full radial profile
     # Shape will be (nsteps, nvelocities)
     v_profile_list = []
@@ -530,9 +566,9 @@ def map_v_inwards_parker(v_orig, r_orig, lon_orig, r_new, gamma=1.5):
             v_kms_arr, T_orig_arr, n_orig_arr, r_orig_km, r_i_km, gamma
         )
         v_profile_list.append(v_i_arr)
-    
+
     v_profile = np.array(v_profile_list)  # Shape: (nsteps, nvelocities)
-    
+
     # Trapezoidal integration: dt = dr / v_mid
     dr_km = np.diff(r_grid_km)  # step sizes in km
     v_mid = 0.5 * (v_profile[:-1, :] + v_profile[1:, :])
@@ -540,7 +576,9 @@ def map_v_inwards_parker(v_orig, r_orig, lon_orig, r_new, gamma=1.5):
     T_integral = np.sum(dt, axis=0)  # transit time in seconds
 
     # If input was scalar, squeeze back to scalar
-    if np.isscalar(v_orig.value) or (hasattr(v_orig.value, 'shape') and v_orig.value.shape == ()):
+    if np.isscalar(v_orig.value) or (
+        hasattr(v_orig.value, "shape") and v_orig.value.shape == ()
+    ):
         T_integral = T_integral[0]
 
     # Compute the longitudinal shift
@@ -549,7 +587,9 @@ def map_v_inwards_parker(v_orig, r_orig, lon_orig, r_new, gamma=1.5):
     return v_new, n_new, T_new, phi_new * u.rad
 
 
-def map_v_boundary_inwards(v_orig, r_orig, r_new, b_orig=np.nan, acc_profile='huxt', gamma=1.5):
+def map_v_boundary_inwards(
+    v_orig, r_orig, r_new, b_orig=np.nan, acc_profile="huxt", gamma=1.5
+):
     """
     Function to map a longitudinal V series from r_outer (in rs) to r_inner (in rs) accounting for
     residual acceleration, but neglecting stream interactions. Produces the required longitude
@@ -575,11 +615,11 @@ def map_v_boundary_inwards(v_orig, r_orig, r_new, b_orig=np.nan, acc_profile='hu
     lon = np.arange(dlon / 2, 2 * np.pi - dlon / 2 + dlon / 10, dlon) * u.rad
 
     # Map each point in to a new speed and longitude
-    if acc_profile == 'huxt':
+    if acc_profile == "huxt":
         v0, phis_new = map_v_inwards(v_orig, r_orig, lon, r_new)
-    elif acc_profile == 'parker':
-         mapped = map_v_inwards_parker(v_orig, r_orig, lon, r_new, gamma=gamma)
-         v0, phis_new = mapped[0], mapped[3]
+    elif acc_profile == "parker":
+        mapped = map_v_inwards_parker(v_orig, r_orig, lon, r_new, gamma=gamma)
+        v0, phis_new = mapped[0], mapped[3]
 
     # Interpolate the mapped speeds back onto the regular Carr long grid,
     # making boundaries periodic
@@ -592,12 +632,21 @@ def map_v_boundary_inwards(v_orig, r_orig, r_new, b_orig=np.nan, acc_profile='hu
         return v_new
 
 
-def map_vmap_inwards(v_map, v_map_lat, v_map_long, r_orig, r_new, b_map=np.nan, acc_profile='huxt', gamma=1.5):
+def map_vmap_inwards(
+    v_map,
+    v_map_lat,
+    v_map_long,
+    r_orig,
+    r_new,
+    b_map=np.nan,
+    acc_profile="huxt",
+    gamma=1.5,
+):
     """
     Function to map a V Carrington map from r_orig (in rs) to r_new (in rs), accounting for
     acceleration, but ignoring stream interaction. Produces the required longitude shift and
     remaps the data
-    Map returned on input coord system, not HUXT resolution.
+    Map returned on input coord system, not SURF resolution.
 
     Args:
         v_map: Solar wind speed Carrington map at original radial boundary. np.array with units
@@ -624,24 +673,29 @@ def map_vmap_inwards(v_map, v_map_lat, v_map_long, r_orig, r_new, b_map=np.nan, 
 
     v_map_new = np.ones((len(v_map_lat), len(v_map_long)))
     b_map_new = np.ones((len(v_map_lat), len(v_map_long)))
-    for ilat in range(0, len(v_map_lat)):
+    for ilat in range(len(v_map_lat)):
         # Map each point in to a new speed and longitude
-        if acc_profile == 'huxt':
+        if acc_profile == "huxt":
             v0, phis_new = map_v_inwards(v_map[ilat, :], r_orig, v_map_long, r_new)
-        elif acc_profile == 'parker':
-            v0, _, _, phis_new = map_v_inwards_parker(v_map[ilat, :], r_orig, v_map_long, r_new, gamma=gamma)
+        elif acc_profile == "parker":
+            v0, _, _, phis_new = map_v_inwards_parker(
+                v_map[ilat, :], r_orig, v_map_long, r_new, gamma=gamma
+            )
 
         # Interpolate the mapped speeds back onto the regular Carr long grid,
         # making boundaries periodic
-        v_map_new[ilat, :] = np.interp(v_map_long.value, phis_new.value, v0.value, period=2 * np.pi)
+        v_map_new[ilat, :] = np.interp(
+            v_map_long.value, phis_new.value, v0.value, period=2 * np.pi
+        )
 
         # check if b_pol needs mapping
         if np.isfinite(b_map).any():
             if v_map.shape != b_map.shape:
                 raise ValueError("v_map and b_map must have the same shape")
 
-            b_map_new[ilat, :] = np.interp(v_map_long.value, phis_new.value, b_map[ilat, :],
-                                           period=2 * np.pi)
+            b_map_new[ilat, :] = np.interp(
+                v_map_long.value, phis_new.value, b_map[ilat, :], period=2 * np.pi
+            )
 
     if np.isfinite(b_map).any():
         return v_map_new * (u.km / u.s), b_map_new
@@ -651,9 +705,9 @@ def map_vmap_inwards(v_map, v_map_lat, v_map_long, r_orig, r_new, b_map=np.nan, 
 
 def get_PFSS_maps(filepath):
     """
-    A function to load, read and process PFSSpy output to provide HUXt boundary conditions as
+    A function to load, read and process PFSSpy output to provide SURF boundary conditions as
     lat-long maps, along with angle from the equator for the maps.
-    Maps returned in native resolution, not HUXt resolution.
+    Maps returned in native resolution, not SURF resolution.
     Maps are not transformed - make sure the PFSS maps are Carrington maps
 
     Args:
@@ -671,11 +725,11 @@ def get_PFSS_maps(filepath):
     if not filepath.exists():
         raise FileNotFoundError(f"PFSS file {filepath} does not exist")
 
-    with netcdf_file(str(filepath), 'r', mmap=False) as nc:
-        br_map = nc.variables['br'][:].copy()
-        vr_map = nc.variables['vr'][:].copy() * (u.km / u.s)
-        phi = nc.variables['ph'][:].copy()
-        cotheta = nc.variables['cos(th)'][:].copy()
+    with netcdf_file(str(filepath), "r", mmap=False) as nc:
+        br_map = nc.variables["br"][:].copy()
+        vr_map = nc.variables["vr"][:].copy() * (u.km / u.s)
+        phi = nc.variables["ph"][:].copy()
+        cotheta = nc.variables["cos(th)"][:].copy()
 
     phi = phi * u.rad
     theta = (np.pi / 2 - np.arccos(cotheta)) * u.rad
@@ -689,10 +743,10 @@ def get_PFSS_maps(filepath):
 
 def get_WSA_maps(filepath):
     """
-    A function to load, read and process WSA FITS maps from the UK Met Office to provide HUXt
+    A function to load, read and process WSA FITS maps from the UK Met Office to provide SURF
     boundary conditions as
     lat-long maps, along with angle from the equator for the maps.
-    Maps returned in native resolution, not HUXt resolution.
+    Maps returned in native resolution, not SURF resolution.
     Maps are transformed to Carrington maps
 
     Args:
@@ -716,22 +770,22 @@ def get_WSA_maps(filepath):
     hdul = fits.open(filepath)
 
     keys = hdul[0].header
-    if 'CARROT' not in keys:
+    if "CARROT" not in keys:
         raise KeyError("CARROT key not found in WSA file header")
 
-    cr_num = hdul[0].header['CARROT']
+    cr_num = hdul[0].header["CARROT"]
 
     # different versions of WSA data have different keywords?
-    if 'GRID' in keys:
-        dgrid = hdul[0].header['GRID'] * np.pi / 180
+    if "GRID" in keys:
+        dgrid = hdul[0].header["GRID"] * np.pi / 180
     else:
-        if 'LONSTEP' not in keys:
+        if "LONSTEP" not in keys:
             raise KeyError("LONSTEP key not found in WSA file header")
-        dgrid = hdul[0].header['LONSTEP'] * np.pi / 180
+        dgrid = hdul[0].header["LONSTEP"] * np.pi / 180
 
     # The map edge longitude is given by the CARRLONG variable.
     # This is 60 degrees from Central meridian (i.e. Earth Carrington longitude)
-    carrlong = zerototwopi((hdul[0].header['CARRLONG']) * np.pi / 180)
+    carrlong = zerototwopi((hdul[0].header["CARRLONG"]) * np.pi / 180)
 
     data = hdul[0].data
     br_map_fits = data[0, :, :]
@@ -762,16 +816,22 @@ def get_WSA_maps(filepath):
     vr_map = np.empty(vr_map_fits.shape)
     br_map = np.empty(br_map_fits.shape)
 
-    for nlat in range(0, len(vr_lat_centres)):
-        interp = interpolate.interp1d(zerototwopi(vr_long_centres + carrlong),
-                                      vr_map_fits[nlat, :], kind="nearest",
-                                      fill_value="extrapolate")
+    for nlat in range(len(vr_lat_centres)):
+        interp = interpolate.interp1d(
+            zerototwopi(vr_long_centres + carrlong),
+            vr_map_fits[nlat, :],
+            kind="nearest",
+            fill_value="extrapolate",
+        )
         vr_map[nlat, :] = interp(vr_long_centres)
 
-    for nlat in range(0, len(br_lat_centres)):
-        interp = interpolate.interp1d(zerototwopi(br_long_centres + carrlong),
-                                      br_map_fits[nlat, :], kind="nearest",
-                                      fill_value="extrapolate")
+    for nlat in range(len(br_lat_centres)):
+        interp = interpolate.interp1d(
+            zerototwopi(br_long_centres + carrlong),
+            br_map_fits[nlat, :],
+            kind="nearest",
+            fill_value="extrapolate",
+        )
         br_map[nlat, :] = interp(br_long_centres)
 
     vr_map = vr_map * (u.km / u.s)
@@ -790,22 +850,20 @@ def _iswa_directory_links(url, timeout):
 
 def _find_previous_iswa_wsa_map(timestamp, version, timeout, base_url):
     """Find the latest GONG_Z WSA map URL at or before ``timestamp``."""
-    root_url = (
-        f'{base_url}/{version}/R21.5/WSA_VEL/GONG_Z/')
+    root_url = f"{base_url}/{version}/R21.5/WSA_VEL/GONG_Z/"
 
-    year_pattern = re.compile(r'^(\d{4})/$')
+    year_pattern = re.compile(r"^(\d{4})/$")
     years = []
     for link in _iswa_directory_links(root_url, timeout):
         match = year_pattern.match(link)
         if match and int(match.group(1)) <= timestamp.year:
             years.append(int(match.group(1)))
 
-    month_pattern = re.compile(r'^(\d{2})/$')
-    filename_pattern = re.compile(
-        r'^vel_(\d{12})R\d+_gongz\.fits$', re.IGNORECASE)
+    month_pattern = re.compile(r"^(\d{2})/$")
+    filename_pattern = re.compile(r"^vel_(\d{12})R\d+_gongz\.fits$", re.IGNORECASE)
 
     for year in sorted(years, reverse=True):
-        year_url = f'{root_url}{year:04d}/'
+        year_url = f"{root_url}{year:04d}/"
         months = []
         for link in _iswa_directory_links(year_url, timeout):
             match = month_pattern.match(link)
@@ -815,14 +873,13 @@ def _find_previous_iswa_wsa_map(timestamp, version, timeout, base_url):
                     months.append(month)
 
         for month in sorted(months, reverse=True):
-            month_url = f'{year_url}{month:02d}/'
+            month_url = f"{year_url}{month:02d}/"
             candidates = []
             for link in _iswa_directory_links(month_url, timeout):
                 filename = urllib.parse.unquote(Path(link).name)
                 match = filename_pattern.match(filename)
                 if match:
-                    file_time = datetime.datetime.strptime(
-                        match.group(1), '%Y%m%d%H%M')
+                    file_time = datetime.datetime.strptime(match.group(1), "%Y%m%d%H%M")
                     if file_time <= timestamp:
                         candidates.append((file_time, filename))
 
@@ -834,10 +891,13 @@ def _find_previous_iswa_wsa_map(timestamp, version, timeout, base_url):
 
 
 def get_WSA_from_ISWA(
-        timestamp, datadir=None, timeout=30,
-        versions=('WSA6', 'WSA5.4', 'WSA5.X'),
-        max_age=datetime.timedelta(days=2),
-        base_url='https://iswa.ccmc.gsfc.nasa.gov/iswa_data_tree/model/solar'):
+    timestamp,
+    datadir=None,
+    timeout=30,
+    versions=("WSA6", "WSA5.4", "WSA5.X"),
+    max_age=datetime.timedelta(days=2),
+    base_url="https://iswa.ccmc.gsfc.nasa.gov/iswa_data_tree/model/solar",
+):
     """
     Download the newest available GONG_Z WSA velocity map at or before a given time.
 
@@ -870,34 +930,36 @@ def get_WSA_from_ISWA(
         requests.RequestException: If an archive request fails.
     """
     if isinstance(timestamp, datetime.date) and not isinstance(
-            timestamp, datetime.datetime):
+        timestamp, datetime.datetime
+    ):
         timestamp = datetime.datetime.combine(timestamp, datetime.time.max)
     elif isinstance(timestamp, Time):
-        timestamp = timestamp.to_datetime(
-            timezone=datetime.timezone.utc).replace(tzinfo=None)
+        timestamp = timestamp.to_datetime(timezone=datetime.UTC).replace(tzinfo=None)
     else:
         timestamp = pd.Timestamp(timestamp).to_pydatetime()
 
     if timestamp.tzinfo is not None:
-        timestamp = timestamp.astimezone(
-            datetime.timezone.utc).replace(tzinfo=None)
+        timestamp = timestamp.astimezone(datetime.UTC).replace(tzinfo=None)
 
     selected = None
     selected_version = None
     for version in versions:
         version_result = _find_previous_iswa_wsa_map(
-            timestamp, version, timeout, base_url)
-        if (version_result is not None and
-                timestamp - version_result[1] <= max_age):
+            timestamp, version, timeout, base_url
+        )
+        if version_result is not None and timestamp - version_result[1] <= max_age:
             selected = version_result
             selected_version = version
             break
 
     if selected is None:
-        max_age_days = max_age.total_seconds() / datetime.timedelta(days=1).total_seconds()
+        max_age_days = (
+            max_age.total_seconds() / datetime.timedelta(days=1).total_seconds()
+        )
         raise FileNotFoundError(
-            f'No GONG_Z WSA map is available within {max_age_days:g} days before '
-            f'{timestamp:%Y-%m-%d %H:%M}.')
+            f"No GONG_Z WSA map is available within {max_age_days:g} days before "
+            f"{timestamp:%Y-%m-%d %H:%M}."
+        )
 
     url, _ = selected
     output_root = get_data_dir() if datadir is None else Path(datadir)
@@ -910,7 +972,7 @@ def get_WSA_from_ISWA(
 
     response = requests.get(url, timeout=timeout)
     response.raise_for_status()
-    temporary_path = output_path.with_suffix(output_path.suffix + '.part')
+    temporary_path = output_path.with_suffix(output_path.suffix + ".part")
     temporary_path.write_bytes(response.content)
     temporary_path.replace(output_path)
 
@@ -920,7 +982,7 @@ def get_WSA_from_ISWA(
 def get_WSA_long_profile(filepath, lat=0.0 * u.deg):
     """
     Function to read and process WSA output to provide a longitude profile at a specified latitude
-    of the solar wind speed for use as boundary conditions in HUXt.
+    of the solar wind speed for use as boundary conditions in SURF.
 
     Args:
         filepath: A complete path to the WSA data file
@@ -929,7 +991,7 @@ def get_WSA_long_profile(filepath, lat=0.0 * u.deg):
 
     Returns:
         vr_in: Solar wind speed as a function of Carrington longitude at solar equator.
-               Interpolated to the default HUXt longitudinal grid. np.array (NDIM = 1) in units
+               Interpolated to the default SURF longitudinal grid. np.array (NDIM = 1) in units
                of km/s
     """
 
@@ -946,7 +1008,9 @@ def get_WSA_long_profile(filepath, lat=0.0 * u.deg):
     # Extract the value at the given latitude
     vr = np.zeros(lon_map.shape)
     for i in range(lon_map.size):
-        vr[i] = np.interp(lat.to(u.rad).value, lat_map.to(u.rad).value, vr_map[:, i].value)
+        vr[i] = np.interp(
+            lat.to(u.rad).value, lat_map.to(u.rad).value, vr_map[:, i].value
+        )
 
     return vr * (u.km / u.s)
 
@@ -954,7 +1018,7 @@ def get_WSA_long_profile(filepath, lat=0.0 * u.deg):
 def get_WSA_br_long_profile(filepath, lat=0.0 * u.deg):
     """
     Function to read and process WSA output to provide a longitude profile at a specified latitude
-    of the HMF polarity for use as boundary conditions in HUXt.
+    of the HMF polarity for use as boundary conditions in SURF.
 
     Args:
         filepath: A complete path to the WSA data file
@@ -963,7 +1027,7 @@ def get_WSA_br_long_profile(filepath, lat=0.0 * u.deg):
 
     Returns:
         vr_in: Solar wind speed as a function of Carrington longitude at solar equator.
-               Interpolated to the default HUXt longitudinal grid. np.array (NDIM = 1) in units
+               Interpolated to the default SURF longitudinal grid. np.array (NDIM = 1) in units
                of km/s
     """
 
@@ -988,7 +1052,7 @@ def get_WSA_br_long_profile(filepath, lat=0.0 * u.deg):
 def get_PFSS_long_profile(filepath, lat=0.0 * u.deg):
     """
     Function to read and process PFSS output to provide a longitude profile at a specified latitude
-    of the solar wind speed for use as boundary conditions in HUXt.
+    of the solar wind speed for use as boundary conditions in SURF.
 
     Args:
         filepath: A complete path to the PFSS data file
@@ -997,7 +1061,7 @@ def get_PFSS_long_profile(filepath, lat=0.0 * u.deg):
 
     Returns:
         vr_in: Solar wind speed as a function of Carrington longitude at solar equator.
-               Interpolated to the default HUXt longitudinal grid. np.array (NDIM = 1) in units
+               Interpolated to the default SURF longitudinal grid. np.array (NDIM = 1) in units
                of km/s
     """
 
@@ -1014,16 +1078,18 @@ def get_PFSS_long_profile(filepath, lat=0.0 * u.deg):
     # Extract the value at the given latitude
     vr = np.zeros(lon_map.shape)
     for i in range(lon_map.size):
-        vr[i] = np.interp(lat.to(u.rad).value, lat_map.to(u.rad).value, vr_map[:, i].value)
+        vr[i] = np.interp(
+            lat.to(u.rad).value, lat_map.to(u.rad).value, vr_map[:, i].value
+        )
 
     return vr * (u.km / u.s)
 
 
 def get_CorTom_vr_map(filepath):
     """
-    A function to load, read and process CorTom output to provide HUXt V boundary conditions as
+    A function to load, read and process CorTom output to provide SURF V boundary conditions as
     lat-long maps.
-    Maps returned in native resolution, not HUXt resolution.
+    Maps returned in native resolution, not SURF resolution.
     Maps are not transformed - make sure the CorTom maps are Carrington maps
 
     Args:
@@ -1042,10 +1108,12 @@ def get_CorTom_vr_map(filepath):
     if not filepath.is_file():
         raise FileNotFoundError(f"CorTom file {filepath} does not exist")
 
-    formats = ['.dat', '.pkl', '.hdf5', '.h5']
+    formats = [".dat", ".pkl", ".hdf5", ".h5"]
 
     if filepath.suffix not in formats:
-        raise ValueError(f"WSA file {filepath} must be in one of the following formats: {formats}")
+        raise ValueError(
+            f"WSA file {filepath} must be in one of the following formats: {formats}"
+        )
 
     if filepath.suffix == ".dat":
         # IDL save file from Aber repository
@@ -1055,7 +1123,9 @@ def get_CorTom_vr_map(filepath):
         vr_longs = copy.copy(cortom_data["lon_rad"])
 
     elif filepath.suffix == ".pkl":
-        print("Pickle format cortom files are deprecated and will be removed in a future release.")
+        print(
+            "Pickle format cortom files are deprecated and will be removed in a future release."
+        )
         # Pickled Cortom output from local or UKMO API
         with open(filepath, "rb") as file:
             data = pickle.load(file)
@@ -1091,14 +1161,14 @@ def get_CorTom_vr_map(filepath):
             vr_longs_out, vr_longs, vr_map[nlat, :], period=2 * np.pi
         )
 
-    return vr_map_out * u.km/u.s, vr_longs_out * u.rad, vr_lats * u.rad
+    return vr_map_out * u.km / u.s, vr_longs_out * u.rad, vr_lats * u.rad
 
 
 def get_CorTom_long_profile(filepath, lat=0.0 * u.deg):
     """
     Function to read and process CorTom (Coronal Tomography) output to provide a longitude
     profile at a specified
-    latitude of the solar wind speed for use as boundary conditions in HUXt.
+    latitude of the solar wind speed for use as boundary conditions in SURF.
 
     Args:
         filepath: A complete path to the CorTom data file
@@ -1107,7 +1177,7 @@ def get_CorTom_long_profile(filepath, lat=0.0 * u.deg):
 
     Returns:
         vr_in: Solar wind speed as a function of Carrington longitude at solar equator.
-               Interpolated to the default HUXt longitudinal grid. np.array in units of km/s
+               Interpolated to the default SURF longitudinal grid. np.array in units of km/s
     """
     filepath = Path(filepath)
     if not filepath.is_file():
@@ -1121,7 +1191,9 @@ def get_CorTom_long_profile(filepath, lat=0.0 * u.deg):
     # Extract the value at the given latitude
     vr = np.zeros(lon_map.shape)
     for i in range(lon_map.size):
-        vr[i] = np.interp(lat.to(u.rad).value, lat_map.to(u.rad).value, vr_map[:, i].value)
+        vr[i] = np.interp(
+            lat.to(u.rad).value, lat_map.to(u.rad).value, vr_map[:, i].value
+        )
 
     return vr * (u.km / u.s)
 
@@ -1149,27 +1221,36 @@ def getMetOfficeWSAandCone(startdate, enddate, datadir=None):
     else:
         boundary_dir = Path(datadir)
 
-    version = 'v1'
+    version = "v1"
     api_key = os.getenv("UKMO_API")
     url_base = "https://gateway.api-management.metoffice.cloud/swx_swimmr_s4/1.0"
 
     startdatestr = startdate.strftime("%Y-%m-%dT%H:%M:%S")
     enddatestr = enddate.strftime("%Y-%m-%dT%H:%M:%S")
 
-    request_url = (url_base + "/" + version + "/data/swc-enlil-wsa?from=" +
-                   startdatestr + "&to=" + enddatestr)
-    response = requests.get(request_url, headers={"accept": "application/json", "apikey": api_key},
-                            timeout=60)
+    request_url = (
+        url_base
+        + "/"
+        + version
+        + "/data/swc-enlil-wsa?from="
+        + startdatestr
+        + "&to="
+        + enddatestr
+    )
+    response = requests.get(
+        request_url,
+        headers={"accept": "application/json", "apikey": api_key},
+        timeout=60,
+    )
 
     success = False
-    wsafilepath = ''
-    conefilepath = ''
-    model_time = ''
+    wsafilepath = ""
+    conefilepath = ""
+    model_time = ""
     if response.status_code == 200:
-
         # Convert to json
         js = response.json()
-        nfiles = len(js['data'])
+        nfiles = len(js["data"])
 
         # get the latest file
         i = nfiles - 1
@@ -1178,22 +1259,26 @@ def getMetOfficeWSAandCone(startdate, enddate, datadir=None):
 
         # start with the most recent file and work back in time
         while i > 0:
-            model_time = js['data'][i]['model_run_time']
-            wsa_file_name = js['data'][i]['gong_file']
-            cone_file_name = js['data'][i]['cone_file']
+            model_time = js["data"][i]["model_run_time"]
+            wsa_file_name = js["data"][i]["gong_file"]
+            cone_file_name = js["data"][i]["cone_file"]
 
             wsa_file_url = url_base + "/" + version + "/" + wsa_file_name
             cone_file_url = url_base + "/" + version + "/" + cone_file_name
 
             if not found_wsa:
-                response_wsa = requests.get(wsa_file_url, headers={"apikey": api_key}, timeout=60)
+                response_wsa = requests.get(
+                    wsa_file_url, headers={"apikey": api_key}, timeout=60
+                )
                 if response_wsa.status_code == 200:
                     wsafilepath = boundary_dir.joinpath(wsa_file_name)
                     with open(wsafilepath, "wb") as file_out:
                         file_out.write(response_wsa.content)
                     found_wsa = True
             if not found_cone:
-                response_cone = requests.get(cone_file_url, headers={"apikey": api_key}, timeout=60)
+                response_cone = requests.get(
+                    cone_file_url, headers={"apikey": api_key}, timeout=60
+                )
                 if response_cone.status_code == 200:
                     conefilepath = boundary_dir.joinpath(cone_file_name)
                     with open(conefilepath, "wb") as file_out:
@@ -1244,14 +1329,14 @@ def import_cone2bc_parameters(filename):
          cmes: A dictionary of the cone cme parameters.
     """
 
-    with open(filename, 'r', encoding='ascii') as file:
+    with open(filename, "r", encoding="ascii") as file:
         data = file.readlines()
 
     # Get the number of cmes.
-    n_cme = int(data[13].split('=')[1].split(',')[0])
+    n_cme = int(data[13].split("=")[1].split(",")[0])
 
     if n_cme == 0:
-        print('Warning: No CMEs in conefile: ' + str(filename))
+        print("Warning: No CMEs in conefile: " + str(filename))
         return {}
 
     # Pull out the rows corresponding to the CME parameters
@@ -1260,7 +1345,7 @@ def import_cone2bc_parameters(filename):
     # Extract the unique keys describing the CME parameters, excluding CME number.
     keys = []
     for i, d in enumerate(cme_sub):
-        k = d.split('=')[0].split('(')[0].strip()
+        k = d.split("=")[0].split("(")[0].strip()
 
         if k not in keys:
             keys.append(k)
@@ -1271,17 +1356,16 @@ def import_cone2bc_parameters(filename):
 
     # Loop the CME parameters and bin into the dictionary
     for i, d in enumerate(cme_sub):
+        parts = d.strip().split("=")
+        param_name = parts[0].split("(")[0]
+        cme_id = int(parts[0].split("(")[1].split(")")[0])
+        param_val = parts[1].split(",")[0]
 
-        parts = d.strip().split('=')
-        param_name = parts[0].split('(')[0]
-        cme_id = int(parts[0].split('(')[1].split(')')[0])
-        param_val = parts[1].split(',')[0]
-
-        if param_name == 'ldates':
+        if param_name == "ldates":
             param_val = param_val.strip("'")
         else:
-            if param_val == '.':  # I presume this is shorthand for zero?
-                param_val = '0.0'
+            if param_val == ".":  # I presume this is shorthand for zero?
+                param_val = "0.0"
             param_val = float(param_val)
 
         cmes[cme_id][param_name] = param_val
@@ -1295,7 +1379,7 @@ def cone_dict_to_cme_list(model, cme_params):
     model.solve(cme_list).
     Assumes an initial height of 21.5 rS
     Args:
-        model: A HUXt instance.
+        model: A SURF instance.
         cme_params: the cone CME parameter dictionary produced by import_cone2bc_parameters.
     returns:
         cme_list: A list of ConeCME instances.
@@ -1304,25 +1388,33 @@ def cone_dict_to_cme_list(model, cme_params):
     cme_list = []
     for cme_id, cme_val in cme_params.items():
         # CME initialisation date
-        t_cme = Time(cme_val['ldates'])
+        t_cme = Time(cme_val["ldates"])
         # CME initialisation relative to model initialisation, in days
         dt_cme = (t_cme - model.time_init).jd * u.day
 
         # Get lon, lat and speed
-        lon = cme_val['lon'] * u.deg
-        lat = cme_val['lat'] * u.deg
-        speed = cme_val['vcld'] * (u.km / u.s)
+        lon = cme_val["lon"] * u.deg
+        lat = cme_val["lat"] * u.deg
+        speed = cme_val["vcld"] * (u.km / u.s)
 
         # Get full angular width, cone2bc.in specifies angular half width under rmajor
-        wid = 2 * cme_val['rmajor'] * u.deg
+        wid = 2 * cme_val["rmajor"] * u.deg
 
         # Set the initial height to be 21.5 rS, the default for WSA
         iheight = 21.5 * u.solRad
 
         thick = 0 * u.solRad
 
-        cme = s.ConeCME(t_launch=dt_cme, longitude=lon, latitude=lat, width=wid, v=speed,
-                        thickness=thick, initial_height=iheight, label=f"CME_{cme_id:02d}")
+        cme = s.ConeCME(
+            t_launch=dt_cme,
+            longitude=lon,
+            latitude=lat,
+            width=wid,
+            v=speed,
+            thickness=thick,
+            initial_height=iheight,
+            label=f"CME_{cme_id:02d}",
+        )
         cme_list.append(cme)
 
     # sort the CME list into chronological order
@@ -1337,10 +1429,10 @@ def cone_dict_to_cme_list(model, cme_params):
 
 def ConeFile_to_ConeCME_list(model, filepath):
     """
-    A function to produce a list of ConeCMEs for input to HUXt derived from a cone2bc.in file,
+    A function to produce a list of ConeCMEs for input to SURF derived from a cone2bc.in file,
     as is used with to input Cone CMEs into Enlil. Assumes CME height of 21.5 rS
     Args:
-        model: A HUXt instance.
+        model: A SURF instance.
         filepath: The path to the relevant cone2bc.in file.
     returns:
         cme_list: A list of ConeCME instances.
@@ -1348,7 +1440,6 @@ def ConeFile_to_ConeCME_list(model, filepath):
     filepath = Path(filepath)
     if not filepath.is_file():
         raise FileNotFoundError(f"Cone CME file {filepath} does not exist")
-
 
     cme_params = import_cone2bc_parameters(filepath)
     cme_list = cone_dict_to_cme_list(model, cme_params)
@@ -1361,7 +1452,7 @@ def ConeFile_to_ConeCME_list_time(filepath, time):
     Simple wrapper for ConeFile_to_ConeCME_list so that dummy model is not needed
     Args:
         filepath: Full filepath to a ConeFile of Cone CME parameters
-        time: The UTC time to initialise HUXt with.
+        time: The UTC time to initialise SURF with.
     Returns:
         cme_list: A list of ConeCME objects that correspond CMEs in a ConeFile
     """
@@ -1370,16 +1461,22 @@ def ConeFile_to_ConeCME_list_time(filepath, time):
         raise FileNotFoundError(f"Cone CME file {filepath} does not exist")
 
     cr, cr_lon_init = datetime2surfinputs(time)
-    dummymodel = s.SURF(v_boundary=np.ones(128) * 400 * (u.km / u.s), simtime=1 * u.day,
-                           cr_num=cr, cr_lon_init=cr_lon_init, lon_out=0.0 * u.deg,
-                           r_min=21.5 * u.solRad)
+    dummymodel = s.SURF(
+        v_boundary=np.ones(128) * 400 * (u.km / u.s),
+        simtime=1 * u.day,
+        cr_num=cr,
+        cr_lon_init=cr_lon_init,
+        lon_out=0.0 * u.deg,
+        r_min=21.5 * u.solRad,
+    )
 
     cme_list = ConeFile_to_ConeCME_list(dummymodel, filepath)
     return cme_list
 
 
-def consolidate_cme_lists(cmelist_list, t_thresh=0.1 * u.day, lon_thresh=10 * u.deg,
-                          lat_thresh=10 * u.deg):
+def consolidate_cme_lists(
+    cmelist_list, t_thresh=0.1 * u.day, lon_thresh=10 * u.deg, lat_thresh=10 * u.deg
+):
     """
     A function which takes a list of CME lists, as produced by multiple
     Hin.ConeFile_to_ConeCME_list_time outputs, and produces a consolidated list. The list of cme
@@ -1416,9 +1513,11 @@ def consolidate_cme_lists(cmelist_list, t_thresh=0.1 * u.day, lon_thresh=10 * u.
                 existing_lat = existingcme.latitude
 
                 # require a similar time, lat and long to be the same CME
-                if ((abs(this_time - existing_time) < t_thresh) &
-                        (zerototwopi(this_long - existing_long) < lon_thresh) &
-                        (abs(this_lat - existing_lat) < lat_thresh)):
+                if (
+                    (abs(this_time - existing_time) < t_thresh)
+                    & (zerototwopi(this_long - existing_long) < lon_thresh)
+                    & (abs(this_lat - existing_lat) < lat_thresh)
+                ):
                     same_cme = True
 
                     # use the values from the newer cone file
@@ -1431,13 +1530,29 @@ def consolidate_cme_lists(cmelist_list, t_thresh=0.1 * u.day, lon_thresh=10 * u.
     return cmelist_master
 
 
-def set_time_dependent_boundary(vgrid_Carr, time_grid, starttime, simtime, r_min=215 * u.solRad,
-                                r_max=1290 * u.solRad, dt_scale=50, latitude=0 * u.deg,
-                                frame='sidereal', lon_start=0 * u.rad, lon_stop=2 * np.pi * u.rad,
-                                lon_out=np.nan, bgrid_Carr=np.nan, rhogrid_Carr=np.nan,
-                                tempgrid_Carr=np.nan, track_cmes=True, solver='huxt',
-                                nlon=128, dr=1.5 * u.solRad,
-                                v_max=3000 * (u.km / u.s), gamma=1.5):
+def set_time_dependent_boundary(
+    vgrid_Carr,
+    time_grid,
+    starttime,
+    simtime,
+    r_min=215 * u.solRad,
+    r_max=1290 * u.solRad,
+    dt_scale=50,
+    latitude=0 * u.deg,
+    frame="sidereal",
+    lon_start=0 * u.rad,
+    lon_stop=2 * np.pi * u.rad,
+    lon_out=np.nan,
+    bgrid_Carr=np.nan,
+    rhogrid_Carr=np.nan,
+    tempgrid_Carr=np.nan,
+    track_cmes=True,
+    solver="huxt",
+    nlon=128,
+    dr=1.5 * u.solRad,
+    v_max=3000 * (u.km / u.s),
+    gamma=1.5,
+):
     """
     Compute an explicitly time-dependent inner boundary condition for SURF rather than deriving
     one from the synodic or sidereal rotation of static coronal structure.
@@ -1465,35 +1580,37 @@ def set_time_dependent_boundary(vgrid_Carr, time_grid, starttime, simtime, r_min
         v_max: Maximum speed used with dr to set the CFL time step.
         gamma: Effective adiabatic index used by the SURF model. Defaults to 1.5.
     returns:
-        model: A HUXt instance initialised with the fully time dependent boundary conditions.
+        model: A SURF instance initialised with the fully time dependent boundary conditions.
     """
-    all_lons, dlon, nlon = s.longitude_grid(nlon=nlon)
+    all_lons, _, nlon = s.longitude_grid(nlon=nlon)
     if np.shape(vgrid_Carr)[0] != nlon:
         raise ValueError(
             f"vgrid_Carr has {np.shape(vgrid_Carr)[0]} longitude cells, "
             f"but nlon={nlon}. Generate the boundary data at the requested "
             "resolution (for example, generate_vCarr_from_OMNI(..., "
-            f"nlon={nlon})).")
+            f"nlon={nlon}))."
+        )
     for name, boundary in (
-            ('bgrid_Carr', bgrid_Carr),
-            ('rhogrid_Carr', rhogrid_Carr),
-            ('tempgrid_Carr', tempgrid_Carr)):
+        ("bgrid_Carr", bgrid_Carr),
+        ("rhogrid_Carr", rhogrid_Carr),
+        ("tempgrid_Carr", tempgrid_Carr),
+    ):
         if np.ndim(boundary) > 0 and np.shape(boundary)[0] != nlon:
             raise ValueError(
-                f"{name} has {np.shape(boundary)[0]} longitude cells, "
-                f"but nlon={nlon}.")
+                f"{name} has {np.shape(boundary)[0]} longitude cells, but nlon={nlon}."
+            )
     s.validate_solver_name(solver)
 
     # see if br boundary conditions are supplied
     do_b = False
     if np.isfinite(bgrid_Carr).any():
         do_b = True
-    
+
     # see if density boundary conditions are supplied
     do_rho = False
     if np.isfinite(rhogrid_Carr).any():
         do_rho = True
-    
+
     # see if temperature boundary conditions are supplied
     do_temp = False
     if np.isfinite(tempgrid_Carr).any():
@@ -1504,23 +1621,44 @@ def set_time_dependent_boundary(vgrid_Carr, time_grid, starttime, simtime, r_min
 
     # set up the dummy model class
     if np.isfinite(lon_out):
-        model = s.SURF(v_boundary=np.ones(nlon) * 400 * (u.km / u.s),
-                       lon_out=lon_out,
-                       latitude=latitude,
-                       r_min=r_min, r_max=r_max,
-                       simtime=simtime, dt_scale=dt_scale,
-                       cr_num=cr, cr_lon_init=cr_lon_init,
-                       frame='synodic', track_cmes=track_cmes,
-                       solver=solver, nlon=nlon, dr=dr, v_max=v_max, gamma=gamma)
+        model = s.SURF(
+            v_boundary=np.ones(nlon) * 400 * (u.km / u.s),
+            lon_out=lon_out,
+            latitude=latitude,
+            r_min=r_min,
+            r_max=r_max,
+            simtime=simtime,
+            dt_scale=dt_scale,
+            cr_num=cr,
+            cr_lon_init=cr_lon_init,
+            frame="synodic",
+            track_cmes=track_cmes,
+            solver=solver,
+            nlon=nlon,
+            dr=dr,
+            v_max=v_max,
+            gamma=gamma,
+        )
     else:
-        model = s.SURF(v_boundary=np.ones(nlon) * 400 * (u.km / u.s),
-                       lon_start=lon_start, lon_stop=lon_stop,
-                       latitude=latitude,
-                       r_min=r_min, r_max=r_max,
-                       simtime=simtime, dt_scale=dt_scale,
-                       cr_num=cr, cr_lon_init=cr_lon_init,
-                       frame=frame, track_cmes=track_cmes,
-                       solver=solver, nlon=nlon, dr=dr, v_max=v_max, gamma=gamma)
+        model = s.SURF(
+            v_boundary=np.ones(nlon) * 400 * (u.km / u.s),
+            lon_start=lon_start,
+            lon_stop=lon_stop,
+            latitude=latitude,
+            r_min=r_min,
+            r_max=r_max,
+            simtime=simtime,
+            dt_scale=dt_scale,
+            cr_num=cr,
+            cr_lon_init=cr_lon_init,
+            frame=frame,
+            track_cmes=track_cmes,
+            solver=solver,
+            nlon=nlon,
+            dr=dr,
+            v_max=v_max,
+            gamma=gamma,
+        )
 
     # extract the values from the model class
     simtime = model.simtime
@@ -1532,25 +1670,26 @@ def set_time_dependent_boundary(vgrid_Carr, time_grid, starttime, simtime, r_min
 
     constants = s.surf_constants()
     rotation_period = None
-    if frame == 'synodic':
-        rotation_period = constants['synodic_period']
-    elif frame == 'sidereal':
-        rotation_period = constants['sidereal_period']
+    if frame == "synodic":
+        rotation_period = constants["synodic_period"]
+    elif frame == "sidereal":
+        rotation_period = constants["sidereal_period"]
 
     model_time = model.model_time
 
-    # interpolate the solar wind speed onto the model grid 
+    # interpolate the solar wind speed onto the model grid
     # variables to store the input conditions.
     input_ambient_ts = np.nan * np.ones((model_time.size, nlon)) * (u.km / u.s)
     if do_b:
         input_ambient_ts_b = np.nan * np.ones((model_time.size, nlon))
     if do_rho:
-        input_ambient_ts_rho = np.nan * np.ones((model_time.size, nlon)) * (u.kg / u.m**3)
+        input_ambient_ts_rho = (
+            np.nan * np.ones((model_time.size, nlon)) * (u.kg / u.m**3)
+        )
     if do_temp:
         input_ambient_ts_temp = np.nan * np.ones((model_time.size, nlon)) * u.K
 
     for t, _ in enumerate(model_time):
-
         mjd = time_init.mjd + model_time[t].to(u.day).value
 
         # find the nearest time to the current model time
@@ -1569,39 +1708,47 @@ def set_time_dependent_boundary(vgrid_Carr, time_grid, starttime, simtime, r_min
         # take the vlong slice at this value
         v_boundary = vgrid_Carr[:, t_input]
         # Handle units if present
-        if hasattr(v_boundary, 'unit'):
+        if hasattr(v_boundary, "unit"):
             v_boundary = v_boundary.value
         v_b_shifted = v_boundary[id_sort]
         # interpolate back to the original grid
-        v_boundary = np.interp(all_lons.value, lon_shifted, v_b_shifted, period=2 * np.pi)
+        v_boundary = np.interp(
+            all_lons.value, lon_shifted, v_b_shifted, period=2 * np.pi
+        )
         input_ambient_ts[t, :] = v_boundary * (u.km / u.s)
 
         if do_b:
             b_boundary = bgrid_Carr[:, t_input]
             b_b_shifted = b_boundary[id_sort]
             # interpolate back to the original grid
-            b_boundary = np.interp(all_lons.value, lon_shifted, b_b_shifted, period=2 * np.pi)
+            b_boundary = np.interp(
+                all_lons.value, lon_shifted, b_b_shifted, period=2 * np.pi
+            )
             input_ambient_ts_b[t, :] = b_boundary
-        
+
         if do_rho:
             rho_boundary = rhogrid_Carr[:, t_input]
             # Normalise density inputs at the boundary-ingestion point. Internally,
             # time-dependent density is always carried as mass density in kg/m^3.
-            if hasattr(rho_boundary, 'unit'):
-                rho_boundary = rho_boundary.to(u.kg / u.m ** 3).value
+            if hasattr(rho_boundary, "unit"):
+                rho_boundary = rho_boundary.to(u.kg / u.m**3).value
             rho_b_shifted = rho_boundary[id_sort]
             # interpolate back to the original grid
-            rho_boundary = np.interp(all_lons.value, lon_shifted, rho_b_shifted, period=2 * np.pi)
-            input_ambient_ts_rho[t, :] = rho_boundary * (u.kg / u.m ** 3)
-        
+            rho_boundary = np.interp(
+                all_lons.value, lon_shifted, rho_b_shifted, period=2 * np.pi
+            )
+            input_ambient_ts_rho[t, :] = rho_boundary * (u.kg / u.m**3)
+
         if do_temp:
             temp_boundary = tempgrid_Carr[:, t_input]
             # Normalise temperature inputs at the boundary-ingestion point.
-            if hasattr(temp_boundary, 'unit'):
+            if hasattr(temp_boundary, "unit"):
                 temp_boundary = temp_boundary.to(u.K).value
             temp_b_shifted = temp_boundary[id_sort]
             # interpolate back to the original grid
-            temp_boundary = np.interp(all_lons.value, lon_shifted, temp_b_shifted, period=2 * np.pi)
+            temp_boundary = np.interp(
+                all_lons.value, lon_shifted, temp_b_shifted, period=2 * np.pi
+            )
             input_ambient_ts_temp[t, :] = temp_boundary * u.K
 
     # fill the nan values
@@ -1612,54 +1759,56 @@ def set_time_dependent_boundary(vgrid_Carr, time_grid, starttime, simtime, r_min
         input_ambient_ts_b[mask] = 0
     if do_rho:
         mask = np.isnan(input_ambient_ts_rho)
-        input_ambient_ts_rho[mask] = 0 * (u.kg / u.m ** 3)
+        input_ambient_ts_rho[mask] = 0 * (u.kg / u.m**3)
     if do_temp:
         mask = np.isnan(input_ambient_ts_temp)
         input_ambient_ts_temp[mask] = 0 * u.K
 
-    # Build kwargs for HUXt model instantiation
+    # Build kwargs for SURF model instantiation
     surf_kwargs = {
-        'v_boundary': np.ones(nlon) * 400 * (u.km / u.s),
-        'simtime': simtime,
-        'cr_num': cr,
-        'cr_lon_init': cr_lon_init,
-        'r_min': r_min,
-        'r_max': r_max,
-        'dt_scale': dt_scale,
-        'latitude': latitude,
-        'input_v_ts': input_ambient_ts,
-        'input_t_ts': model_time,
-        'track_cmes': track_cmes,
-        'solver': solver,
-        'nlon': nlon,
-        'dr': dr,
-        'v_max': v_max,
-        'gamma': gamma
+        "v_boundary": np.ones(nlon) * 400 * (u.km / u.s),
+        "simtime": simtime,
+        "cr_num": cr,
+        "cr_lon_init": cr_lon_init,
+        "r_min": r_min,
+        "r_max": r_max,
+        "dt_scale": dt_scale,
+        "latitude": latitude,
+        "input_v_ts": input_ambient_ts,
+        "input_t_ts": model_time,
+        "track_cmes": track_cmes,
+        "solver": solver,
+        "nlon": nlon,
+        "dr": dr,
+        "v_max": v_max,
+        "gamma": gamma,
     }
-    
+
     # Add optional boundary condition time series
     if do_b:
-        surf_kwargs['input_b_ts'] = input_ambient_ts_b
+        surf_kwargs["input_b_ts"] = input_ambient_ts_b
     if do_rho:
-        surf_kwargs['input_rho_ts'] = input_ambient_ts_rho
+        surf_kwargs["input_rho_ts"] = input_ambient_ts_rho
     if do_temp:
-        surf_kwargs['input_temp_ts'] = input_ambient_ts_temp
-    
+        surf_kwargs["input_temp_ts"] = input_ambient_ts_temp
+
     # Set frame and longitude parameters
     if np.isfinite(lon_out):  # single longitude
-        surf_kwargs['frame'] = 'synodic'
-        surf_kwargs['lon_out'] = lon_out
+        surf_kwargs["frame"] = "synodic"
+        surf_kwargs["lon_out"] = lon_out
     else:  # multiple longitudes
-        surf_kwargs['frame'] = frame
-        surf_kwargs['lon_start'] = lon_start
-        surf_kwargs['lon_stop'] = lon_stop
-    
+        surf_kwargs["frame"] = frame
+        surf_kwargs["lon_start"] = lon_start
+        surf_kwargs["lon_stop"] = lon_stop
+
     model = s.SURF(**surf_kwargs)
 
     return model
 
 
-def get_DONKI_coneCMEs(startdate, enddate, mostAccOnly='true', catalog='ALL', feature='LE'):
+def get_DONKI_coneCMEs(
+    startdate, enddate, mostAccOnly="true", catalog="ALL", feature="LE"
+):
     """
     Retrieve Cone CME parameters from DONKI over a given time window.
     Args:
@@ -1673,12 +1822,12 @@ def get_DONKI_coneCMEs(startdate, enddate, mostAccOnly='true', catalog='ALL', fe
         cme_params: A dictionary of Cone CME parameters
     """
 
-    startdate_str = startdate.strftime('%Y-%m-%d')
-    stopdate_str = enddate.strftime('%Y-%m-%d')
+    startdate_str = startdate.strftime("%Y-%m-%d")
+    stopdate_str = enddate.strftime("%Y-%m-%d")
     url_head = "https://ccmc.gsfc.nasa.gov/DONKI-API/get/CMEAnalysis?startDate="
-    url_1 = url_head + startdate_str + '&endDate=' + stopdate_str
-    url_2 = '&mostAccurateOnly=' + mostAccOnly + '&feature=' + feature
-    url_3 = '&catalog=' + catalog
+    url_1 = url_head + startdate_str + "&endDate=" + stopdate_str
+    url_2 = "&mostAccurateOnly=" + mostAccOnly + "&feature=" + feature
+    url_3 = "&catalog=" + catalog
     url = url_1 + url_2 + url_3
 
     print(f"Attempting query: {url}")
@@ -1691,13 +1840,17 @@ def get_DONKI_coneCMEs(startdate, enddate, mostAccOnly='true', catalog='ALL', fe
             df = pd.DataFrame(data)
 
             # standardise the headers
-            df_renamed = df.rename(columns={'time21_5': 'ldates',
-                                            'latitude': 'lat',
-                                            'longitude': 'lon',
-                                            'halfAngle': 'rmajor',
-                                            'speed': 'vcld'})
+            df_renamed = df.rename(
+                columns={
+                    "time21_5": "ldates",
+                    "latitude": "lat",
+                    "longitude": "lon",
+                    "halfAngle": "rmajor",
+                    "speed": "vcld",
+                }
+            )
             # convert to a dictionary
-            cme_params = df_renamed.to_dict(orient='index')
+            cme_params = df_renamed.to_dict(orient="index")
 
         else:
             print("No response for " + url)
@@ -1706,7 +1859,9 @@ def get_DONKI_coneCMEs(startdate, enddate, mostAccOnly='true', catalog='ALL', fe
     return cme_params
 
 
-def get_DONKI_cme_list(model, startdate, enddate, mostAccOnly='true', catalog='ALL', feature='LE'):
+def get_DONKI_cme_list(
+    model, startdate, enddate, mostAccOnly="true", catalog="ALL", feature="LE"
+):
     """
     Retrieve Cone CME parameters from DONKI and create a list of ``ConeCME`` objects.
     Args:
@@ -1721,9 +1876,9 @@ def get_DONKI_cme_list(model, startdate, enddate, mostAccOnly='true', catalog='A
         cme_list: A list of ConeCME objects.
     """
 
-    cme_params = get_DONKI_coneCMEs(startdate, enddate,
-                                    mostAccOnly=mostAccOnly,
-                                    catalog=catalog, feature=feature)
+    cme_params = get_DONKI_coneCMEs(
+        startdate, enddate, mostAccOnly=mostAccOnly, catalog=catalog, feature=feature
+    )
     cme_list = cone_dict_to_cme_list(model, cme_params)
 
     return cme_list
@@ -1741,13 +1896,20 @@ def get_earth_lat(dt):
 
     """
 
-    earth = s.Observer('earth', Time([dt]))
+    earth = s.Observer("earth", Time([dt]))
     return earth.lat_c[0]
 
 
-def surf_td_input_from_WSA_runs(datadir, start_dt, stop_dt, latitude, deacc=True,
-                                input_res_days=0.1, nlon=128,
-                                format_template='models%2Fenlil%2FYYYY%2FMM%2FDD%2FHH%2Fwsa.gong.fits'):
+def surf_td_input_from_WSA_runs(
+    datadir,
+    start_dt,
+    stop_dt,
+    latitude,
+    deacc=True,
+    input_res_days=0.1,
+    nlon=128,
+    format_template="models%2Fenlil%2FYYYY%2FMM%2FDD%2FHH%2Fwsa.gong.fits",
+):
     """
     Produces intput data for a time-dependent SURF run from a collections of pre-downloaded WSA solutions.
 
@@ -1760,7 +1922,7 @@ def surf_td_input_from_WSA_runs(datadir, start_dt, stop_dt, latitude, deacc=True
         input_res_days: float, resolution in days at which SURF input is generated
         nlon: int, number of longitude grid cells (should match the SURF model)
         format_template: str, file format with YYYY, MM, DD, HH, mm and ss used to identify the timestamp
-    
+
     Returns:
         vlongs: 2D array of solar-wind speed as a function of longitude and time
         brlongs, 2d array, Br as a function of lon and time
@@ -1773,24 +1935,24 @@ def surf_td_input_from_WSA_runs(datadir, start_dt, stop_dt, latitude, deacc=True
     datadir = Path(datadir)
     if not datadir.is_dir():
         raise NotADirectoryError("Directory of WSA files does not exist")
-    
+
     def parse_format(filename, format_template):
         """
         Attempt to extract a datetime from filename using the given format_template.
         Returns a datetime object or None.
         """
-        
+
         PLACEHOLDERS = {"YYYY": 4, "MM": 2, "DD": 2, "HH": 2, "mm": 2, "SS": 2}
         idx = 0
         date_parts = {}
         i = 0
-  
+
         while i < len(format_template):
             matched = False
             for key, length in PLACEHOLDERS.items():
-                if format_template[i:i+len(key)] == key:
+                if format_template[i : i + len(key)] == key:
                     # Extract the part from filename
-                    date_str = filename[idx:idx+length]
+                    date_str = filename[idx : idx + length]
                     if not date_str.isdigit():
                         return None  # Invalid number, fail early
                     date_parts[key] = int(date_str)
@@ -1806,7 +1968,7 @@ def surf_td_input_from_WSA_runs(datadir, start_dt, stop_dt, latitude, deacc=True
                     return None
                 i += 1
                 idx += 1
-  
+
         try:
             return datetime.datetime(
                 date_parts.get("YYYY", 1900),
@@ -1814,54 +1976,55 @@ def surf_td_input_from_WSA_runs(datadir, start_dt, stop_dt, latitude, deacc=True
                 date_parts.get("DD", 1),
                 date_parts.get("HH", 0),
                 date_parts.get("mm", 0),
-                date_parts.get("SS", 0)
+                date_parts.get("SS", 0),
             )
         except ValueError:
             return None
 
     def get_files_in_date_range(datadir, start_dt, end_dt, format_template):
         files_with_dates = []
-  
+
         for filename in datadir.iterdir():
             file_date = parse_format(filename.name, format_template)
             if file_date and start_dt <= file_date <= end_dt:
                 files_with_dates.append((file_date, filename))
-  
+
         files_with_dates.sort(key=lambda x: x[0])
         return files_with_dates
 
     # get all the files in a given directory that are within the data range
-    files_with_dates = get_files_in_date_range(datadir, start_dt, stop_dt, format_template)
+    files_with_dates = get_files_in_date_range(
+        datadir, start_dt, stop_dt, format_template
+    )
 
     # read in each file and extract the speeds and Br at a given lat
     vlong_list = []
     brlong_list = []
     mjd_list = []
-    
+
     # get the required longitude grid
-    dlon = 2*np.pi / nlon
+    dlon = 2 * np.pi / nlon
     lon_min_full = dlon / 2.0
-    lon_max_full = 2*np.pi - (dlon / 2.0)
+    lon_max_full = 2 * np.pi - (dlon / 2.0)
     lon, dlon = np.linspace(lon_min_full, lon_max_full, nlon, retstep=True)
     lon = lon * u.rad
 
     for filenum, _ in enumerate(files_with_dates):
-    
         filepath = files_with_dates[filenum][1]
         dt = files_with_dates[filenum][0]
-        
+
         # get the longitude grid of the map
         if filepath.exists():
-            vr_map, vr_longs, vr_lats, br_map, br_longs, br_lats, cr_fits = get_WSA_maps(filepath)
-                
+            _, vr_longs, _, _, br_longs, _, _ = get_WSA_maps(filepath)
+
         # get the Earth lat slice
         v_in = get_WSA_long_profile(filepath, lat=latitude)
         if deacc:
             # deaccelerate them?
-            v_in, lon_temp = map_v_inwards(v_in, 215 * u.solRad, vr_longs,  21.5 * u.solRad)
+            v_in, _ = map_v_inwards(v_in, 215 * u.solRad, vr_longs, 21.5 * u.solRad)
 
         br_in = get_WSA_br_long_profile(filepath, lat=latitude)
-         
+
         # store the data, on the required longitude grid
         vlong_list.append(np.interp(lon, vr_longs, v_in))
         brlong_list.append(np.interp(lon, br_longs, br_in))
@@ -1871,16 +2034,16 @@ def surf_td_input_from_WSA_runs(datadir, start_dt, stop_dt, latitude, deacc=True
     vlongs_1d = np.array(vlong_list).T
     brlongs_1d = np.array(brlong_list).T
     mjds_1d = np.array(mjd_list)
-    
+
     n_longs = len(vlongs_1d[:, 0])
 
     # increase the time resolution of the vlongs for the time-dependent runs
     mjds = np.arange(mjds_1d[0], mjds_1d[-1], input_res_days)
-    times = Time(mjds + 2400000.5, format='jd').datetime
+    times = Time(mjds + 2400000.5, format="jd").datetime
     vlongs = np.ones((n_longs, len(mjds)))
     brlongs = np.ones((n_longs, len(mjds)))
-    for n in range(0, n_longs):
+    for n in range(n_longs):
         vlongs[n, :] = np.interp(mjds, mjds_1d, vlongs_1d[n, :])
         brlongs[n, :] = np.interp(mjds, mjds_1d, brlongs_1d[n, :])
-    
+
     return vlongs, brlongs, lon, mjds, times
