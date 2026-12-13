@@ -3796,7 +3796,7 @@ def time_grid(simtime, dt_scale, dr=None, v_max=None, buffertime=0 * u.s):
     dtdr = dt / dr
 
     # Model time steps, from the start of spin-up to the end of the simulation
-    n_buffer = int(np.fix((buffertime / dt).decompose().value))
+    n_buffer = int(np.trunc((buffertime / dt).decompose().value))
     n_sim = int(np.ceil((simtime / dt).decompose().value))
     model_time = np.arange(-n_buffer, n_sim + 1) * dt
 
