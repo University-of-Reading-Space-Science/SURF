@@ -575,7 +575,9 @@ def test_setup_dirs_does_not_need_optional_data_folders(monkeypatch):
         os.path,
         "isdir",
         lambda path: (
-            False if path.endswith(("example_inputs", "insitu")) else isdir(path)
+            False
+            if os.fspath(path).endswith(("example_inputs", "insitu"))
+            else isdir(path)
         ),
     )
     dirs = s._setup_dirs_()
