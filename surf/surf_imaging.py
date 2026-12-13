@@ -2,18 +2,19 @@
 This module contains the SyntheticImager class, which generates synthetic heliospheric images from
 SURF model output.
 """
+
 import copy
 
 import astropy.constants as const
-from astropy.coordinates import SkyCoord, spherical_to_cartesian
-from sunpy.coordinates import frames
 import astropy.units as u
-import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
 import numpy as np
-from scipy.interpolate import RegularGridInterpolator
-from scipy.integrate import trapezoid
 import skimage as ski
+from astropy.coordinates import SkyCoord, spherical_to_cartesian
+from scipy.integrate import trapezoid
+from scipy.interpolate import RegularGridInterpolator
+from sunpy.coordinates import frames
 
 from surf import surf as s
 
@@ -39,24 +40,18 @@ class SyntheticImager:
             Must be greater than elon_min, and both values must have the same sign.
         """
         if elon_min <= 0:
-            raise ValueError(
-                f"elon_min ({elon_min}) must be positive. "
-            )
+            raise ValueError(f"elon_min ({elon_min}) must be positive. ")
         if elon_max <= 0:
-            raise ValueError(
-                f"elon_max ({elon_max}) must be positive. "
-            )
+            raise ValueError(f"elon_max ({elon_max}) must be positive. ")
         if elon_min >= elon_max:
             raise ValueError(
                 f"elon_min ({elon_min}) must be less than elon_max ({elon_max})."
             )
 
         if (pa < 0) | (pa > 360):
-            raise ValueError(
-                f"pa ({pa}) must be in the range of 0 to 360. "
-            )
+            raise ValueError(f"pa ({pa}) must be in the range of 0 to 360. ")
 
-        self.sigma_e = 7.95 * 10 ** (-30) * u.m ** 2 / u.steradian
+        self.sigma_e = 7.95 * 10 ** (-30) * u.m**2 / u.steradian
         self.u_ld = 0.63  # Limb darkening coefficient. For 5500 angstroms.
 
         # Store the pa.
@@ -80,7 +75,7 @@ class SyntheticImager:
         self.e_grid, self.z_grid = np.meshgrid(self.e, self.z)
 
         # Astropy/Sunpy HPR needs delta not elon.
-        self.delta_grid = self.e_grid - 90*u.deg
+        self.delta_grid = self.e_grid - 90 * u.deg
 
         self.pa_grid = np.full_like(self.e_grid, self.pa)
 
@@ -105,7 +100,7 @@ class SyntheticImager:
             lat=self.position.lat[time_step],
             radius=self.position.r[time_step],
             obstime=self.position.time[time_step],
-            frame=frames.HeliographicStonyhurst
+            frame=frames.HeliographicStonyhurst,
         )
 
         los_hpr = SkyCoord(
@@ -114,23 +109,25 @@ class SyntheticImager:
             distance=self.z_grid,
             observer=observer_heeq,
             obstime=observer_heeq.obstime,
-            frame=frames.HelioprojectiveRadial
+            frame=frames.HelioprojectiveRadial,
         )
 
         los_heeq = los_hpr.transform_to(
             frames.HeliographicStonyhurst(obstime=los_hpr.obstime)
-            )
+        )
 
         self.r_grid = los_heeq.radius.to(u.m)
         # Normalise longitudes to 0-360, as it plays nicer with SURF
-        self.lon_grid = np.rad2deg(np.mod(los_heeq.lon.to_value(u.rad), 2.0 * np.pi)) * u.deg
+        self.lon_grid = (
+            np.rad2deg(np.mod(los_heeq.lon.to_value(u.rad), 2.0 * np.pi)) * u.deg
+        )
         self.lat_grid = los_heeq.lat.to(u.deg)
 
         # Scattering angle of radial illumination at each LOS - using cosine rule
         r_o = self.position.r[time_step]
         r_p = self.r_grid
         r_op = self.z_grid
-        cos_chi = (r_op ** 2 + r_p ** 2 - r_o ** 2) / (2.0 * r_p * r_op)
+        cos_chi = (r_op**2 + r_p**2 - r_o**2) / (2.0 * r_p * r_op)
         self.chi_grid = np.arccos(np.clip(cos_chi, -1.0, 1.0))
 
         # Compute the angular halfwidth of the Sun from the observer's position
@@ -188,7 +185,7 @@ class SyntheticImager:
         so2 = so * so
         co2 = co * co
 
-        with np.errstate(divide='ignore', invalid='ignore'):
+        with np.errstate(divide="ignore", invalid="ignore"):
             G = co2 * np.log((1.0 + so) / co) / so
         G = np.nan_to_num(G, nan=0.0, posinf=0.0)
 
@@ -215,11 +212,14 @@ class SyntheticImager:
         a, b, c, d = self.van_de_hulst_coeffs()
         sc2 = np.sin(self.chi_grid.to(u.rad).value) ** 2
 
-        gt = (np.zeros(sc2.shape) * scatter_coeff.unit) + scatter_coeff * ((1 - self.u_ld) * c +
-                                                                     self.u_ld * d)  # EQ 1(
+        gt = (np.zeros(sc2.shape) * scatter_coeff.unit) + scatter_coeff * (
+            (1 - self.u_ld) * c + self.u_ld * d
+        )  # EQ 1(
         # C) # in Xiong et al. 2013
 
-        gp = scatter_coeff * sc2 * ((1 - self.u_ld) * a + self.u_ld * b)  # EQ 1(D) in Xiong et al.
+        gp = (
+            scatter_coeff * sc2 * ((1 - self.u_ld) * a + self.u_ld * b)
+        )  # EQ 1(D) in Xiong et al.
         # 2013
 
         g = 2 * gt - gp  # EQ 1 in Xiong et al. 2013
@@ -272,11 +272,11 @@ class SyntheticImager:
 
         # Minimum elongation permitted by the model inner boundary
         elon_min_model = np.arcsin(
-            model.SURFlat[0].r[0].to(u.solRad).value /
-            self.position.r[time_step].to(u.solRad).value)
+            model.SURFlat[0].r[0].to(u.solRad).value
+            / self.position.r[time_step].to(u.solRad).value
+        )
 
         for i in range(I_fov.shape[1]):
-
             elon = self.e[i]
 
             # Skip LoS that cross the model inner boundary — leave columns as NaN
@@ -286,7 +286,9 @@ class SyntheticImager:
             mask = fov_mask[:, i]
             n_e_los = self.get_los_density(interpolator, elon, replace_nans=True)
             n_e_los[mask] = 0.0
-            I, Ir, It, Ip, polarisation = self.compute_los_intensity_profile(n_e_los, elon)
+            I, Ir, It, Ip, polarisation = self.compute_los_intensity_profile(
+                n_e_los, elon
+            )
             I_fov[:, i] = I
             It_fov[:, i] = It
             Ir_fov[:, i] = Ir
@@ -304,9 +306,11 @@ class SyntheticImager:
         # SURF longitudes are on [0, 2*pi); normalise transformed HEEQ
         # longitudes before querying the periodic padded axis.
         lon = np.mod(self.lon_grid[:, id_elon].to_value(u.rad), 2.0 * np.pi)
-        coords = [self.r_grid[:, id_elon].to_value(u.m).ravel(),
-                  lon.ravel(),
-                  self.lat_grid[:, id_elon].to_value(u.rad).ravel()]
+        coords = [
+            self.r_grid[:, id_elon].to_value(u.m).ravel(),
+            lon.ravel(),
+            self.lat_grid[:, id_elon].to_value(u.rad).ravel(),
+        ]
         coords = np.column_stack(coords)
         n_e_los = interpolator(coords).reshape(self.z.shape)  # * (1.0 / u.m ** 3)
 
@@ -346,8 +350,9 @@ class SyntheticImager:
 
             # Mask elongations that cross the model inner boundary
             elon_min_model = np.arcsin(
-                model.SURFlat[0].r[0].to(u.solRad).value /
-                self.position.r[time_step].to(u.solRad).value)
+                model.SURFlat[0].r[0].to(u.solRad).value
+                / self.position.r[time_step].to(u.solRad).value
+            )
             invalid = self.e.to(u.rad).value < elon_min_model
             jmap[invalid, time_step] = np.nan
 
@@ -364,7 +369,7 @@ class SyntheticImager:
         elons = self.e.to(u.deg).value
 
         cmap = plt.cm.gray.copy()
-        cmap.set_bad(color='midnightblue')
+        cmap.set_bad(color="midnightblue")
 
         fig, ax = plt.subplots(figsize=(15, 5))
         vmin, vmax = np.nanpercentile(jmap, [2, 98])
@@ -372,9 +377,9 @@ class SyntheticImager:
 
         ax.set_ylim(self.e_min.to(u.deg).value, self.e_max.to(u.deg).value)
         ax.set_xlim(times[0], times[-1])
-        ax.set_xlabel(f'Date in {times[0].year}')
-        ax.set_ylabel('Elongation [deg]')
-        ax.xaxis.set_major_formatter(mdates.DateFormatter('%m-%dT%H'))
+        ax.set_xlabel(f"Date in {times[0].year}")
+        ax.set_ylabel("Elongation [deg]")
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%dT%H"))
 
         fig.subplots_adjust(left=0.08, bottom=0.12, right=0.98, top=0.98)
 
@@ -390,17 +395,17 @@ class SyntheticImager:
         elons = self.e.to(u.deg).value
 
         cmap = plt.cm.gray.copy()
-        cmap.set_bad(color='midnightblue')
+        cmap.set_bad(color="midnightblue")
 
-        fig, ax = plt.subplots(figsize=(15,5))
+        fig, ax = plt.subplots(figsize=(15, 5))
         vmin, vmax = np.nanpercentile(jmap, [2, 98])
         ax.pcolormesh(times, elons, jmap, cmap=cmap, vmin=vmin, vmax=vmax)
 
         ax.set_ylim(self.e_min.to(u.deg).value, self.e_max.to(u.deg).value)
         ax.set_xlim(times[0], times[-1])
-        ax.set_xlabel(f'Date in {times[0].year}')
-        ax.set_ylabel('Elongation [deg]')
-        ax.xaxis.set_major_formatter(mdates.DateFormatter('%m-%dT%H'))
+        ax.set_xlabel(f"Date in {times[0].year}")
+        ax.set_ylabel("Elongation [deg]")
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%dT%H"))
 
         fig.subplots_adjust(left=0.08, bottom=0.12, right=0.98, top=0.98)
 
@@ -408,8 +413,8 @@ class SyntheticImager:
             cme_profiles = self.track_cmes(model, jmap)
             for cme in cme_profiles:
                 for key, val in cme.items():
-                    t = (model.SURFlat[0].time_init + val['t']*u.day).datetime
-                    ax.plot(t, val['e'], 'r.', label=key)
+                    t = (model.SURFlat[0].time_init + val["t"] * u.day).datetime
+                    ax.plot(t, val["e"], "r.", label=key)
 
         return fig, ax
 
@@ -425,7 +430,8 @@ class SyntheticImager:
         if not model.SURFlat[0].cmes:
             raise ValueError(
                 "model.cmes is empty. Solve the model with at least one ConeCME before calling "
-                "track_cmes.")
+                "track_cmes."
+            )
         if not all(isinstance(cme, s.ConeCME) for cme in model.SURFlat[0].cmes):
             raise TypeError(
                 f"All entries in model.cmes must be instances of s.ConeCME. "
@@ -466,16 +472,18 @@ class SyntheticImager:
                     continue
 
                 r_obs = self.position.r[id_t].to(u.m).value
-                r_nose_fast = r_min + 1.25 * cme.v.to(u.m/u.s).value * (travel_time + dt_pad)
-                r_nose_slow = r_min + 0.75 * cme.v.to(u.m / u.s).value * (travel_time - dt_pad)
+                r_nose_fast = r_min + 1.25 * cme.v.to(u.m / u.s).value * (
+                    travel_time + dt_pad
+                )
+                r_nose_slow = r_min + 0.75 * cme.v.to(u.m / u.s).value * (
+                    travel_time - dt_pad
+                )
 
                 e_fast = np.rad2deg(np.arctan(r_nose_fast / r_obs))
                 e_slow = np.rad2deg(np.arctan(r_nose_slow / r_obs))
-                if e_fast > self.e_max.to(u.deg).value:
-                    e_fast = self.e_max.to(u.deg).value
+                e_fast = min(e_fast, self.e_max.to(u.deg).value)
 
-                if e_slow > self.e_max.to(u.deg).value:
-                    e_slow = self.e_max.to(u.deg).value
+                e_slow = min(e_slow, self.e_max.to(u.deg).value)
 
                 if e_slow == e_fast:
                     # Leave this loop, as CME has almost certainly left the field of view.
@@ -495,7 +503,6 @@ class SyntheticImager:
             # times
             profiles = {}
             for id_r, region in enumerate(regions):
-
                 # Do not include small regions
                 if region.area < 5:
                     continue
@@ -512,13 +519,15 @@ class SyntheticImager:
                     e_pix_mean[id_tu] = np.nanmean(e_pix[id_t])
 
                 t_real = t_pix_unique + model.SURFlat[0].time_init.jd
-                profiles[f"feature_{id_r:02d}"] = {'t': t_pix_unique, 't_real': t_real,
-                                                   'e': e_pix_mean}
+                profiles[f"feature_{id_r:02d}"] = {
+                    "t": t_pix_unique,
+                    "t_real": t_real,
+                    "e": e_pix_mean,
+                }
 
             cme_profiles.append(profiles)
 
         return cme_profiles
-
 
     def _density_interpolator(self, model, time_step):
         """
@@ -532,7 +541,9 @@ class SyntheticImager:
 
         if not isinstance(model, s.SURF3d):
             raise TypeError("model must be an instance of SURF3d")
-        if not model.SURFlat or any(not hasattr(run, "rho_grid") for run in model.SURFlat):
+        if not model.SURFlat or any(
+            not hasattr(run, "rho_grid") for run in model.SURFlat
+        ):
             raise ValueError("SURF3d must contain solved compressible SURF runs")
 
         reference = model.SURFlat[0]
@@ -542,9 +553,7 @@ class SyntheticImager:
 
         # Stack the latitude-plane fields. The resulting shape is
         # (latitude, radius, longitude).
-        density = np.stack(
-            [run.rho_grid[time_step] for run in model.SURFlat], axis=0
-        )
+        density = np.stack([run.rho_grid[time_step] for run in model.SURFlat], axis=0)
 
         # Reorder the axes to (radius, longitude, latitude), as expected by
         # RegularGridInterpolator.
@@ -552,18 +561,22 @@ class SyntheticImager:
 
         # Convert proton mass density to electron number density, assuming
         # quasi-neutrality: n_e = n_p = rho / m_p.
-        density = (density / const.m_p).to_value(u.m ** -3)
+        density = (density / const.m_p).to_value(u.m**-3)
 
         # Pad longitude axis with wrap-around ghost cells to stop edge effects
         # ToDo: Padding might be unnecessary for a wedge solution.
         lon_pad = np.concatenate([[lon[-1] - 2.0 * np.pi], lon, [lon[0] + 2.0 * np.pi]])
-        density_pad = np.concatenate([density[:, -1:, :], density, density[:, :1, :]], axis=1)
+        density_pad = np.concatenate(
+            [density[:, -1:, :], density, density[:, :1, :]], axis=1
+        )
 
-        interpolator = RegularGridInterpolator((r, lon_pad, lat),
-                                               density_pad,
-                                               method='linear',
-                                               bounds_error=False,
-                                               fill_value=np.nan)
+        interpolator = RegularGridInterpolator(
+            (r, lon_pad, lat),
+            density_pad,
+            method="linear",
+            bounds_error=False,
+            fill_value=np.nan,
+        )
 
         return interpolator
 
@@ -589,7 +602,8 @@ class SyntheticImager:
         if lon.size < 2:
             # A one-longitude model has support only at its sampled longitude.
             id_bad_lon = ~np.isclose(
-                np.mod(lon_imgr - lon[0], 2.0 * np.pi), 0.0,
+                np.mod(lon_imgr - lon[0], 2.0 * np.pi),
+                0.0,
             )
         else:
             gaps = np.diff(np.concatenate((lon, [lon[0] + 2.0 * np.pi])))
@@ -629,16 +643,19 @@ class SyntheticImager:
 
         if not self._latitude_compatible_check:
             n_t = self.position.time.size
-            steps = [0, n_t //2, n_t - 1]
+            steps = [0, n_t // 2, n_t - 1]
             for time_step in steps:
                 self._compute_fov_geometry(time_step)
-                if (self.lat_grid.min() < model.lat.min() or
-                        self.lat_grid.max() > model.lat.max()):
-                    raise ValueError("SURF3d latitude range does not cover the imager FOV")
+                if (
+                    self.lat_grid.min() < model.lat.min()
+                    or self.lat_grid.max() > model.lat.max()
+                ):
+                    raise ValueError(
+                        "SURF3d latitude range does not cover the imager FOV"
+                    )
 
             # Update the latitude check flag
             self._latitude_compatible_check = True
-
 
     def plot_los_3d(self, time_step, ert):
         """Plot a line of sight in heliocentric spherical-polar coordinates.
@@ -661,18 +678,20 @@ class SyntheticImager:
         self._compute_fov_geometry(time_step)
 
         # Observer Cartesian coords
-        x_o, y_o, z_o = spherical_to_cartesian(self.position.r[time_step],
-                                               self.position.lat[time_step],
-                                               self.position.lon[time_step])
+        x_o, y_o, z_o = spherical_to_cartesian(
+            self.position.r[time_step],
+            self.position.lat[time_step],
+            self.position.lon[time_step],
+        )
 
         x_o = x_o.to(u.solRad)
         y_o = y_o.to(u.solRad)
         z_o = z_o.to(u.solRad)
 
         # Observer Cartesian coords
-        x_e, y_e, z_e = spherical_to_cartesian(ert.r[time_step],
-                                               ert.lat[time_step],
-                                               ert.lon[time_step])
+        x_e, y_e, z_e = spherical_to_cartesian(
+            ert.r[time_step], ert.lat[time_step], ert.lon[time_step]
+        )
 
         x_e = x_e.to(u.solRad)
         y_e = y_e.to(u.solRad)
@@ -686,9 +705,11 @@ class SyntheticImager:
         ax.scatter(x_e, y_e, z_e, color="tab:blue", s=50, label="Earth")
 
         # LOS Cartesian coords
-        x, y, z = spherical_to_cartesian(self.r_grid[::20, ::10],
-                                         self.lat_grid[::20, ::10],
-                                         self.lon_grid[::20, ::10])
+        x, y, z = spherical_to_cartesian(
+            self.r_grid[::20, ::10],
+            self.lat_grid[::20, ::10],
+            self.lon_grid[::20, ::10],
+        )
 
         x = x.to(u.solRad)
         y = y.to(u.solRad)
@@ -725,13 +746,12 @@ def compute_target_hpr_coords(observer, target):
     elon = np.zeros(observer.time.size)
 
     for i in range(observer.time.size):
-
         observer_heeq = SkyCoord(
             lon=observer.lon[i],
             lat=observer.lat[i],
             radius=observer.r[i],
             obstime=observer.time[i],
-            frame=frames.HeliographicStonyhurst
+            frame=frames.HeliographicStonyhurst,
         )
 
         target_heeq = SkyCoord(
@@ -739,17 +759,16 @@ def compute_target_hpr_coords(observer, target):
             lat=target.lat[i],
             radius=target.r[i],
             obstime=target.time[i],
-            frame=frames.HeliographicStonyhurst
+            frame=frames.HeliographicStonyhurst,
         )
 
         # Convert the HEEQ CME coords to HPR.
         target_hpr = target_heeq.transform_to(
             frames.HelioprojectiveRadial(
-                observer=observer_heeq,
-                obstime=target_heeq.obstime
+                observer=observer_heeq, obstime=target_heeq.obstime
             )
         )
-        
+
         psi[i] = target_hpr.psi.to(u.deg).value
         elon[i] = target_hpr.theta.to(u.deg).value
 

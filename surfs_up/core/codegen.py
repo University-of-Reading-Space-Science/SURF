@@ -264,7 +264,7 @@ def build_generated_code(request: SimulationRequest) -> str:
                 else f"{function_prefix}_forecast"
             )
             forecast_datetime = ambient.get("forecast_datetime")
-            forecast_time = (
+            forecast_time_expression = (
                 f"datetime.datetime.fromisoformat({forecast_datetime!r})"
                 if forecast_datetime
                 else "start_time + datetime.timedelta(days=5)"
@@ -275,10 +275,18 @@ def build_generated_code(request: SimulationRequest) -> str:
                 raw_omni_start = "start_time - datetime.timedelta(days=28)"
                 raw_omni_end = "start_time + datetime.timedelta(days=simtime.to_value(u.day) + 28)"
             else:
-                call_start = forecast_time
-                second = "simtime=simtime, buffertime=5*u.day"
-                raw_omni_start = f"{forecast_time} - datetime.timedelta(days=28)"
-                raw_omni_end = f"{forecast_time} + datetime.timedelta(days=28)"
+                lines.extend(
+                    [
+                        f"forecast_time = {forecast_time_expression}",
+                        "if forecast_time < start_time:",
+                        "    raise ValueError('Forecast time must not be before the model start time')",
+                        "forecast_buffer = ((forecast_time - start_time).total_seconds()/86400)*u.day",
+                    ]
+                )
+                call_start = "forecast_time"
+                second = "simtime=simtime, buffertime=forecast_buffer"
+                raw_omni_start = "forecast_time - datetime.timedelta(days=28)"
+                raw_omni_end = "forecast_time + datetime.timedelta(days=28)"
             longitude_args = ""
             if not state.get("is_1d", False):
                 longitude_args = (
@@ -288,7 +296,7 @@ def build_generated_code(request: SimulationRequest) -> str:
             if spacecraft == "OMNI":
                 lines.extend(_raw_omni_gap_fill_lines(raw_omni_start, raw_omni_end))
             elif spacecraft == "SWPC":
-                swpc_end = raw_omni_end if fn.endswith("reconstruction") else forecast_time
+                swpc_end = raw_omni_end if fn.endswith("reconstruction") else "forecast_time"
                 lines.extend(_raw_swpc_gap_fill_lines(raw_omni_start, swpc_end))
             if spacecraft in {"OMNI", "SWPC"}:
                 if omni_icme_list != "None":
@@ -298,16 +306,11 @@ def build_generated_code(request: SimulationRequest) -> str:
                     post_icme_buffer_days = float(
                         ambient.get("post_icme_buffer_days", 1.0)
                     )
-                    donki_quality_arg = (
-                        f", donki_min_quality={int(ambient.get('donki_icme_min_quality', 1))}"
-                        if omni_icme_list == "DONKI" else ""
-                    )
                     lines.append(
                         "omni_input = sinsit.removeICMEs("
                         f"omni_input, icme_list={omni_icme_list!r}, "
                         f"pre_icme_buffer={pre_icme_buffer_days}, "
-                        f"post_icme_buffer={post_icme_buffer_days}"
-                        f"{donki_quality_arg})"
+                        f"post_icme_buffer={post_icme_buffer_days})"
                     )
             wrapper_icme_list = omni_icme_list
             sta_buffer_args = ""
@@ -372,16 +375,11 @@ def build_generated_code(request: SimulationRequest) -> str:
                 post_icme_buffer_days = float(
                     ambient.get("post_icme_buffer_days", 1.0)
                 )
-                donki_quality_arg = (
-                    f", donki_min_quality={int(ambient.get('donki_icme_min_quality', 1))}"
-                    if omni_icme_list == "DONKI" else ""
-                )
                 lines.append(
                     "omni_input = sinsit.removeICMEs("
                     f"omni_input, icme_list={omni_icme_list!r}, "
                     f"pre_icme_buffer={pre_icme_buffer_days}, "
-                    f"post_icme_buffer={post_icme_buffer_days}"
-                    f"{donki_quality_arg})"
+                    f"post_icme_buffer={post_icme_buffer_days})"
                 )
                 wrapper_icme_list = "None"
             if ambient.get("use_215_inner_boundary", True):
@@ -479,6 +477,7 @@ def build_generated_code(request: SimulationRequest) -> str:
         ]
     )
     lines.append("cme_list = []")
+    default_cme_profile = "square"
     if state.get("grab_donki_at_run_start"):
         donki_defaults = state.get("donki_cme_defaults", {})
         donki_feature = str(donki_defaults.get("feature", "LE")).strip().upper()
@@ -489,14 +488,16 @@ def build_generated_code(request: SimulationRequest) -> str:
         donki_query_feature = "" if donki_feature == "NULL" else donki_feature
         lines.extend(
             [
-                "donki_end_time = start_time + datetime.timedelta(days=simtime.to_value(u.day))",
+                "donki_start_time = model.time_init.to_datetime()",
+                "donki_end_time = donki_start_time + datetime.timedelta(days=simtime.to_value(u.day))",
+                "print(f'Querying DONKI cone CMEs from {donki_start_time} through {donki_end_time}')",
                 "try:",
-                f"    donki_cmes = sin.get_DONKI_cme_list(model, start_time, donki_end_time, feature={donki_query_feature!r})",
+                f"    donki_cmes = sin.get_DONKI_cme_list(model, donki_start_time, donki_end_time, feature={donki_query_feature!r})",
                 "except Exception as exc:",
                 "    raise RuntimeError('DONKI CME data could not be accessed') from exc",
                 "print(f'Loaded {len(donki_cmes)} DONKI cone CMEs for this run')",
                 "for donki_cme in donki_cmes:",
-                f"    donki_cme.profile_type = {donki_defaults.get('profile_type', 'sinusoidal' if solver in {'hydro', 'hydro-pui'} else 'square')!r}",
+                f"    donki_cme.profile_type = {donki_defaults.get('profile_type', default_cme_profile)!r}",
                 f"    donki_cme.cme_expansion = {bool(donki_defaults.get('cme_expansion', False))}",
                 f"    donki_cme.cme_fixed_duration = {bool(donki_defaults.get('cme_fixed_duration', True))}",
                 f"    donki_cme.fixed_duration = {float(donki_defaults.get('fixed_duration_hr', 12))}*u.hour",
@@ -530,7 +531,7 @@ def build_generated_code(request: SimulationRequest) -> str:
             f"cme_fixed_duration={bool(cme.get('cme_fixed_duration', True))}",
             f"fixed_duration={float(cme.get('fixed_duration_hr', 12))}*u.hour",
             *plasma,
-            f"profile_type={cme.get('profile_type', 'square')!r}",
+            f"profile_type={cme.get('profile_type', default_cme_profile)!r}",
         ]
         lines.extend(
             [f"cme_{index} = s.ConeCME(" + ", ".join(args) + ")", f"cme_list.append(cme_{index})"]

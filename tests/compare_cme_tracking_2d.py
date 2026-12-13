@@ -4,17 +4,15 @@ import time
 
 import matplotlib.pyplot as plt
 import numpy as np
-from astropy import units as u
-
 import surf.surf as s
 import surf.surf_analysis as sa
-
+from astropy import units as u
 
 # The same ambient wind and CME are used in all six runs.
 nlon = 128
 v_boundary = np.ones(nlon) * 400 * u.km / u.s
 b_boundary = np.ones(nlon)
-b_boundary[nlon // 2:] = -1
+b_boundary[nlon // 2 :] = -1
 streak_carr = np.arange(0, 360, 10) * u.deg
 
 
@@ -30,14 +28,14 @@ def make_cme():
 
 
 def solve_once(solver, track_cmes, other_particles):
-    model_kwargs = dict(
-        v_boundary=v_boundary,
-        simtime=2.5 * u.day,
-        dt_scale=4,
-        nlon=nlon,
-        solver=solver,
-        track_cmes=track_cmes,
-    )
+    model_kwargs = {
+        "v_boundary": v_boundary,
+        "simtime": 2.5 * u.day,
+        "dt_scale": 4,
+        "nlon": nlon,
+        "solver": solver,
+        "track_cmes": track_cmes,
+    }
     if other_particles:
         model_kwargs["b_boundary"] = b_boundary
     model = s.SURF(**model_kwargs)
@@ -97,9 +95,7 @@ for _, label, elapsed in cases:
     print(f"{label:<45} {elapsed:>10.2f} s")
 print("-" * 62)
 
-fig, axes = plt.subplots(
-    2, 3, figsize=(17, 11), subplot_kw={"projection": "polar"}
-)
+fig, axes = plt.subplots(2, 3, figsize=(17, 11), subplot_kw={"projection": "polar"})
 for ax, (model, title, elapsed) in zip(axes.flat, cases):
     sa.plot(
         model,
@@ -114,5 +110,5 @@ for ax, (model, title, elapsed) in zip(axes.flat, cases):
     ax.set_title(f"{title}\nsolve time = {elapsed:.2f} s")
 
 fig.tight_layout()
-#fig.savefig("cme_tracking_comparison.png", dpi=150)
+# fig.savefig("cme_tracking_comparison.png", dpi=150)
 plt.show()
