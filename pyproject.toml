@@ -46,6 +46,10 @@ dependencies = [
 "surf.notebooks" = ["*.ipynb"]
 "surfs_up.web" = ["templates/*.html"]
 
+[tool.setuptools.data-files]
+"tests" = ["tests/generate_reference_data.py", "compare_cme_tracking_2d.py"]
+"tests/reference_data" = ["tests/reference_data/*"]
+
 [project.scripts]
 surf-make-ephemeris = "surf.scripts.make_ephemeris:main"
 surf-open-examples = "surf.scripts.open_examples_notebook:main"
