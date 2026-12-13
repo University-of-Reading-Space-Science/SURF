@@ -8,6 +8,7 @@ WARNING: this overwrites tests/reference_data/surf_regression.npz. Only run it
 when a change to SURF's numerical output is intended, after checking that the
 change is correct, and record the reason in the commit message.
 """
+
 import time
 
 import numpy as np

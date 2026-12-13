@@ -14,6 +14,7 @@ If a change to the output is intended (for example a bug fix), regenerate the
 reference data with ``python tests/generate_reference_data.py`` and record the
 reason in the commit message.
 """
+
 import datetime
 import importlib.metadata
 import os
@@ -22,14 +23,15 @@ import pathlib
 import h5py
 import numpy as np
 import pytest
-from astropy import units as u
-from astropy.utils import iers
-
 import surf.surf as s
 import surf.surf_analysis as sa
 import surf.surf_inputs as sin
+from astropy import units as u
+from astropy.utils import iers
 
-REFERENCE_FILE = pathlib.Path(__file__).parent / "reference_data" / "surf_regression.npz"
+REFERENCE_FILE = (
+    pathlib.Path(__file__).parent / "reference_data" / "surf_regression.npz"
+)
 
 # Relative tolerance for regression comparisons. Each field's absolute
 # tolerance is RTOL times its largest magnitude, which allows for
@@ -59,19 +61,37 @@ def no_iers_download():
 def make_cmes():
     """Return two CMEs that between them use every ConeCME option."""
     return [
-        s.ConeCME(t_launch=0.4 * u.day, longitude=0 * u.deg, latitude=0 * u.deg,
-                  width=60 * u.deg, v=1000 * (u.km / u.s), thickness=5 * u.solRad),
-        s.ConeCME(t_launch=1.2 * u.day, longitude=-40 * u.deg, latitude=5 * u.deg,
-                  width=45 * u.deg, v=700 * (u.km / u.s), thickness=2 * u.solRad,
-                  cme_expansion=True, cme_fixed_duration=False,
-                  profile_type="sinusoidal"),
+        s.ConeCME(
+            t_launch=0.4 * u.day,
+            longitude=0 * u.deg,
+            latitude=0 * u.deg,
+            width=60 * u.deg,
+            v=1000 * (u.km / u.s),
+            thickness=5 * u.solRad,
+        ),
+        s.ConeCME(
+            t_launch=1.2 * u.day,
+            longitude=-40 * u.deg,
+            latitude=5 * u.deg,
+            width=45 * u.deg,
+            v=700 * (u.km / u.s),
+            thickness=2 * u.solRad,
+            cme_expansion=True,
+            cme_fixed_duration=False,
+            profile_type="sinusoidal",
+        ),
     ]
 
 
 def _model(**kwargs):
     """Return a SURF model with the shared test defaults."""
-    settings = dict(v_boundary=V_BOUNDARY, cr_num=2080, cr_lon_init=180 * u.deg,
-                    simtime=3 * u.day, dt_scale=4)
+    settings = {
+        "v_boundary": V_BOUNDARY,
+        "cr_num": 2080,
+        "cr_lon_init": 180 * u.deg,
+        "simtime": 3 * u.day,
+        "dt_scale": 4,
+    }
     settings.update(kwargs)
     return s.SURF(**settings)
 
@@ -80,6 +100,7 @@ def _model(**kwargs):
 # Reference simulations
 # ----------------------------------------------------------------------------
 
+
 def case_huxt_2d():
     model = _model(b_boundary=B_BOUNDARY)
     model.solve(make_cmes(), streak_carr=STREAK_CARR)
@@ -87,8 +108,12 @@ def case_huxt_2d():
 
 
 def case_huxt_sidereal_wedge():
-    model = _model(b_boundary=B_BOUNDARY, frame="sidereal",
-                   lon_start=270 * u.deg, lon_stop=90 * u.deg)
+    model = _model(
+        b_boundary=B_BOUNDARY,
+        frame="sidereal",
+        lon_start=270 * u.deg,
+        lon_stop=90 * u.deg,
+    )
     model.solve(make_cmes())
     return model
 
@@ -106,23 +131,39 @@ def case_huxt_time_dependent():
     vgrid = 430 + 120 * np.sin(_LONS[:, None] + drift[None, :])
     bgrid = np.sign(np.cos(_LONS[:, None] + 0.4 + drift[None, :]))
     model = sin.set_time_dependent_boundary(
-        vgrid * (u.km / u.s), time_grid, datetime.datetime(2022, 2, 3),
-        3 * u.day, r_min=21.5 * u.solRad, r_max=240 * u.solRad, dt_scale=4,
-        frame="sidereal", bgrid_Carr=bgrid)
+        vgrid * (u.km / u.s),
+        time_grid,
+        datetime.datetime(2022, 2, 3),
+        3 * u.day,
+        r_min=21.5 * u.solRad,
+        r_max=240 * u.solRad,
+        dt_scale=4,
+        frame="sidereal",
+        bgrid_Carr=bgrid,
+    )
     model.solve(make_cmes())
     return model
 
 
 def case_huxt_chunked():
     model = _model(b_boundary=B_BOUNDARY, lon_start=300 * u.deg, lon_stop=60 * u.deg)
-    s.solve_chunked(model, make_cmes(), chunk_simtime=1 * u.day,
-                    streak_carr=STREAK_CARR, verbose=False)
+    s.solve_chunked(
+        model,
+        make_cmes(),
+        chunk_simtime=1 * u.day,
+        streak_carr=STREAK_CARR,
+        verbose=False,
+    )
     return model
 
 
 def case_hydro_wedge():
-    model = _model(solver="hydro", b_boundary=B_BOUNDARY,
-                   lon_start=350 * u.deg, lon_stop=30 * u.deg)
+    model = _model(
+        solver="hydro",
+        b_boundary=B_BOUNDARY,
+        lon_start=350 * u.deg,
+        lon_stop=30 * u.deg,
+    )
     model.solve(make_cmes(), streak_carr=STREAK_CARR)
     return model
 
@@ -168,8 +209,11 @@ def _values(array, unit=None):
 def summarise(model):
     """Reduce a solved model to the arrays stored in the reference file."""
     it = np.unique(np.linspace(0, model.nt_out - 1, N_TIME_SAMPLES).round().astype(int))
-    il = np.unique(np.linspace(0, model.nlon - 1, min(model.nlon, N_LON_SAMPLES))
-                   .round().astype(int))
+    il = np.unique(
+        np.linspace(0, model.nlon - 1, min(model.nlon, N_LON_SAMPLES))
+        .round()
+        .astype(int)
+    )
 
     def grid(array, unit=None):  # (time, r, lon)
         return _values(array, unit)[it][:, :, il]
@@ -185,7 +229,7 @@ def summarise(model):
         "cme_v_kms": particles(model.cme_particles_v),
     }
     if model.compressible:
-        out["rho_kgm3"] = grid(model.rho_grid, u.kg / u.m ** 3)
+        out["rho_kgm3"] = grid(model.rho_grid, u.kg / u.m**3)
         out["temp_K"] = grid(model.temp_grid, u.K)
     if model.track_b:
         out["b_polarity"] = grid(model.b_grid)
@@ -196,12 +240,14 @@ def summarise(model):
     arrivals = []
     for cme in model.cmes:
         stats = cme.compute_arrival_at_body("EARTH")
-        arrivals.append([
-            float(stats["hit"]),
-            stats["t_transit"].to_value(u.day),
-            stats["v"].to_value(u.km / u.s),
-            stats["r"].to_value(u.solRad),
-        ])
+        arrivals.append(
+            [
+                float(stats["hit"]),
+                stats["t_transit"].to_value(u.day),
+                stats["v"].to_value(u.km / u.s),
+                stats["r"].to_value(u.solRad),
+            ]
+        )
     out["cme_arrival"] = np.array(arrivals, dtype=float).reshape(-1, 4)
     return out
 
@@ -209,6 +255,7 @@ def summarise(model):
 # ----------------------------------------------------------------------------
 # Regression tests
 # ----------------------------------------------------------------------------
+
 
 @pytest.fixture(scope="module")
 def reference():
@@ -220,23 +267,32 @@ def reference():
 
 def _assert_matches(actual, expected, name, rtol=RTOL):
     actual, expected = _values(actual), _values(expected)
-    assert actual.shape == expected.shape, f"{name}: shape {actual.shape} != {expected.shape}"
+    assert actual.shape == expected.shape, (
+        f"{name}: shape {actual.shape} != {expected.shape}"
+    )
     nan_actual, nan_expected = np.isnan(actual), np.isnan(expected)
     assert np.array_equal(nan_actual, nan_expected), (
-        f"{name}: NaN pattern differs at {np.count_nonzero(nan_actual != nan_expected)} points")
+        f"{name}: NaN pattern differs at {np.count_nonzero(nan_actual != nan_expected)} points"
+    )
     finite = expected[~nan_expected]
     scale = np.max(np.abs(finite)) if finite.size else 0.0
-    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=rtol * scale,
-                               equal_nan=True, err_msg=name)
+    np.testing.assert_allclose(
+        actual, expected, rtol=rtol, atol=rtol * scale, equal_nan=True, err_msg=name
+    )
 
 
 @pytest.mark.parametrize("case", CASES)
 def test_regression(case, reference):
     actual = summarise(CASES[case]())
     prefix = case + "/"
-    expected = {key[len(prefix):]: value for key, value in reference.items()
-                if key.startswith(prefix)}
-    assert expected, f"No reference data for {case}; run tests/generate_reference_data.py"
+    expected = {
+        key[len(prefix) :]: value
+        for key, value in reference.items()
+        if key.startswith(prefix)
+    }
+    assert expected, (
+        f"No reference data for {case}; run tests/generate_reference_data.py"
+    )
     assert set(actual) == set(expected), "Different outputs from the reference run"
     for key in sorted(expected):
         _assert_matches(actual[key], expected[key], f"{case}/{key}")
@@ -246,10 +302,14 @@ def test_regression(case, reference):
 # Verification tests
 # ----------------------------------------------------------------------------
 
+
 def test_huxt_steady_state_matches_analytic_acceleration():
     """A uniform boundary relaxes to HUXt's analytic residual-acceleration profile."""
-    model = _model(v_boundary=np.full(NLON, 400.0) * (u.km / u.s),
-                   lon_out=0 * u.deg, simtime=1 * u.day)
+    model = _model(
+        v_boundary=np.full(NLON, 400.0) * (u.km / u.s),
+        lon_out=0 * u.deg,
+        simtime=1 * u.day,
+    )
     model.solve([])
 
     constants = s.surf_constants()
@@ -264,37 +324,50 @@ def test_huxt_steady_state_matches_analytic_acceleration():
 
 def test_hydro_steady_state_conserves_mass_flux():
     """In a steady, uniform hydro wind rho * v * r**2 is constant with radius."""
-    model = _model(v_boundary=np.full(NLON, 400.0) * (u.km / u.s),
-                   lon_out=0 * u.deg, simtime=2 * u.day, solver="hydro")
+    model = _model(
+        v_boundary=np.full(NLON, 400.0) * (u.km / u.s),
+        lon_out=0 * u.deg,
+        simtime=2 * u.day,
+        solver="hydro",
+    )
     model.solve([])
 
-    flux = (model.rho_grid[-1, :, 0] * model.v_grid[-1, :, 0] * model.r ** 2).value
+    flux = (model.rho_grid[-1, :, 0] * model.v_grid[-1, :, 0] * model.r**2).value
     assert np.ptp(flux) / np.mean(flux) < 0.02
     assert np.all(np.diff(model.v_grid[-1, :, 0].value) >= 0)
 
 
 def test_parallel_solve_matches_serial():
     def run(parallel):
-        model = _model(b_boundary=B_BOUNDARY, lon_start=300 * u.deg, lon_stop=60 * u.deg,
-                       parallel=parallel)
+        model = _model(
+            b_boundary=B_BOUNDARY,
+            lon_start=300 * u.deg,
+            lon_stop=60 * u.deg,
+            parallel=parallel,
+        )
         model.solve(make_cmes(), streak_carr=STREAK_CARR)
         return model
 
     serial, parallel = run(False), run(True)
     np.testing.assert_array_equal(parallel.v_grid.value, serial.v_grid.value)
     np.testing.assert_array_equal(parallel.b_grid, serial.b_grid)
-    np.testing.assert_array_equal(parallel.cme_particles_r.value, serial.cme_particles_r.value)
-    np.testing.assert_array_equal(parallel.streak_particles_r.value,
-                                  serial.streak_particles_r.value)
+    np.testing.assert_array_equal(
+        parallel.cme_particles_r.value, serial.cme_particles_r.value
+    )
+    np.testing.assert_array_equal(
+        parallel.streak_particles_r.value, serial.streak_particles_r.value
+    )
 
 
 @pytest.mark.parametrize("solver", ["huxt", "hydro"])
 def test_save_and_load_round_trip(solver, tmp_path):
     cme_list = make_cmes()
-    cme_list[0].cme_density = 300 / u.cm ** 3
+    cme_list[0].cme_density = 300 / u.cm**3
     cme_list[0].cme_temperature = 5e5 * u.K
     if solver == "huxt":
-        model = _model(b_boundary=B_BOUNDARY, lon_start=330 * u.deg, lon_stop=30 * u.deg)
+        model = _model(
+            b_boundary=B_BOUNDARY, lon_start=330 * u.deg, lon_stop=30 * u.deg
+        )
         model.solve(cme_list, streak_carr=STREAK_CARR)
     else:
         model = _model(solver="hydro", lon_out=0 * u.deg)
@@ -311,18 +384,21 @@ def test_save_and_load_round_trip(solver, tmp_path):
     np.testing.assert_array_equal(loaded.time_out.value, model.time_out.value)
     np.testing.assert_array_equal(loaded.lon.value, model.lon.value)
     np.testing.assert_array_equal(loaded.v_grid.value, model.v_grid.value)
-    np.testing.assert_array_equal(_values(loaded.cme_particles_r),
-                                  _values(model.cme_particles_r))
+    np.testing.assert_array_equal(
+        _values(loaded.cme_particles_r), _values(model.cme_particles_r)
+    )
     if model.compressible:
         np.testing.assert_array_equal(loaded.rho_grid.value, model.rho_grid.value)
         np.testing.assert_array_equal(loaded.temp_grid.value, model.temp_grid.value)
     if model.track_b:
         np.testing.assert_array_equal(loaded.b_grid, model.b_grid)
-        np.testing.assert_array_equal(_values(loaded.hcs_particles_r),
-                                      _values(model.hcs_particles_r))
+        np.testing.assert_array_equal(
+            _values(loaded.hcs_particles_r), _values(model.hcs_particles_r)
+        )
     if model.track_streak:
-        np.testing.assert_array_equal(_values(loaded.streak_particles_r),
-                                      _values(model.streak_particles_r))
+        np.testing.assert_array_equal(
+            _values(loaded.streak_particles_r), _values(model.streak_particles_r)
+        )
 
     assert len(cmes) == len(model.cmes)
     for loaded_cme, cme in zip(cmes, model.cmes, strict=True):
@@ -332,27 +408,56 @@ def test_save_and_load_round_trip(solver, tmp_path):
         assert loaded_cme.cme_temperature == cme.cme_temperature
         assert loaded_cme.profile_type == cme.profile_type
         for j, coords in cme.coords.items():
-            np.testing.assert_array_equal(loaded_cme.coords[j]["r"].to_value(u.km),
-                                          coords["r"].to_value(u.km))
+            np.testing.assert_array_equal(
+                loaded_cme.coords[j]["r"].to_value(u.km), coords["r"].to_value(u.km)
+            )
 
 
-@pytest.mark.parametrize("settings, chunk_simtime", [
-    (dict(b_boundary=B_BOUNDARY, lon_start=300 * u.deg, lon_stop=60 * u.deg), 1 * u.day),
-    (dict(b_boundary=B_BOUNDARY, lon_start=300 * u.deg, lon_stop=60 * u.deg, dt_scale=3),
-     0.7 * u.day),
-    (dict(solver="hydro", b_boundary=B_BOUNDARY, lon_start=350 * u.deg, lon_stop=10 * u.deg),
-     1 * u.day),
-], ids=["huxt", "huxt-uneven-chunks", "hydro"])
+@pytest.mark.parametrize(
+    "settings, chunk_simtime",
+    [
+        (
+            {
+                "b_boundary": B_BOUNDARY,
+                "lon_start": 300 * u.deg,
+                "lon_stop": 60 * u.deg,
+            },
+            1 * u.day,
+        ),
+        (
+            {
+                "b_boundary": B_BOUNDARY,
+                "lon_start": 300 * u.deg,
+                "lon_stop": 60 * u.deg,
+                "dt_scale": 3,
+            },
+            0.7 * u.day,
+        ),
+        (
+            {
+                "solver": "hydro",
+                "b_boundary": B_BOUNDARY,
+                "lon_start": 350 * u.deg,
+                "lon_stop": 10 * u.deg,
+            },
+            1 * u.day,
+        ),
+    ],
+    ids=["huxt", "huxt-uneven-chunks", "hydro"],
+)
 def test_chunked_solve_matches_single_solve(settings, chunk_simtime):
     """Splitting a run into chunks reproduces a single solve() to rounding error."""
     streaks = {"streak_carr": STREAK_CARR}
     single = _model(**settings)
     single.solve(make_cmes(), **streaks)
     chunked = _model(**settings)
-    s.solve_chunked(chunked, make_cmes(), chunk_simtime=chunk_simtime, verbose=False,
-                    **streaks)
+    s.solve_chunked(
+        chunked, make_cmes(), chunk_simtime=chunk_simtime, verbose=False, **streaks
+    )
 
-    np.testing.assert_allclose(chunked.time_out.value, single.time_out.value, rtol=1e-12)
+    np.testing.assert_allclose(
+        chunked.time_out.value, single.time_out.value, rtol=1e-12
+    )
     fields = ["v_grid", "cme_particles_r", "cme_particles_v"]
     if single.compressible:
         fields += ["rho_grid", "temp_grid"]
@@ -361,17 +466,22 @@ def test_chunked_solve_matches_single_solve(settings, chunk_simtime):
     if single.track_streak:
         fields += ["streak_particles_r"]
     for field in fields:
-        _assert_matches(getattr(chunked, field), getattr(single, field), field, rtol=1e-9)
+        _assert_matches(
+            getattr(chunked, field), getattr(single, field), field, rtol=1e-9
+        )
     for chunked_cme, single_cme in zip(chunked.cmes, single.cmes, strict=True):
         np.testing.assert_allclose(
             chunked_cme.compute_arrival_at_body("EARTH")["t_transit"].to_value(u.s),
             single_cme.compute_arrival_at_body("EARTH")["t_transit"].to_value(u.s),
-            rtol=1e-9, equal_nan=True)
+            rtol=1e-9,
+            equal_nan=True,
+        )
 
 
 # ----------------------------------------------------------------------------
 # Tests for specific fixes
 # ----------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize("frame", ["synodic", "sidereal"])
 def test_cme_arrival_accepts_single_values_and_any_angle_unit(frame):
@@ -380,13 +490,19 @@ def test_cme_arrival_accepts_single_values_and_any_angle_unit(frame):
     cme = model.cmes[0]
     n_times = model.nt_out
     radius = 215 * u.solRad
-    expected = cme.compute_arrival_at_location(np.full(n_times, np.deg2rad(10.0)) * u.rad,
-                                               np.full(n_times, radius.value) * radius.unit)
+    expected = cme.compute_arrival_at_location(
+        np.full(n_times, np.deg2rad(10.0)) * u.rad,
+        np.full(n_times, radius.value) * radius.unit,
+    )
     assert expected["hit"]
     if frame == "synodic":
         assert u.isclose(expected["lon"], 10 * u.deg)
 
-    for longitude in (10 * u.deg, np.deg2rad(10.0) * u.rad, np.full(n_times, 10.0) * u.deg):
+    for longitude in (
+        10 * u.deg,
+        np.deg2rad(10.0) * u.rad,
+        np.full(n_times, 10.0) * u.deg,
+    ):
         stats = cme.compute_arrival_at_location(longitude, radius)
         assert stats["hit"]
         assert u.isclose(stats["t_transit"], expected["t_transit"], rtol=1e-12)
@@ -415,8 +531,11 @@ def test_streaklines_are_the_same_in_degrees_and_radians():
         model.solve([], streak_carr=streak_carr)
         return model.streak_particles_r.value
 
-    np.testing.assert_allclose(run(np.array([30.0, 150.0]) * u.deg),
-                               run(np.deg2rad([30.0, 150.0]) * u.rad), rtol=1e-12)
+    np.testing.assert_allclose(
+        run(np.array([30.0, 150.0]) * u.deg),
+        run(np.deg2rad([30.0, 150.0]) * u.rad),
+        rtol=1e-12,
+    )
 
 
 def test_solve_clears_all_restart_state():
@@ -428,8 +547,16 @@ def test_solve_clears_all_restart_state():
     assert model._v_init is not None
 
     model.solve([])
-    for attr in ("_v_init", "_rho_init", "_temp_init", "_cme_r_init", "_cme_v_init",
-                 "_hcs_r_init", "_hcs_count_init", "_streak_r_init"):
+    for attr in (
+        "_v_init",
+        "_rho_init",
+        "_temp_init",
+        "_cme_r_init",
+        "_cme_v_init",
+        "_hcs_r_init",
+        "_hcs_count_init",
+        "_streak_r_init",
+    ):
         assert getattr(model, attr) is None, attr
 
 
@@ -444,7 +571,12 @@ def test_cone_cme_works_without_an_installed_package(monkeypatch):
 
 def test_setup_dirs_does_not_need_optional_data_folders(monkeypatch):
     isdir = os.path.isdir
-    monkeypatch.setattr(os.path, "isdir", lambda path: (
-        False if path.endswith(("example_inputs", "insitu")) else isdir(path)))
+    monkeypatch.setattr(
+        os.path,
+        "isdir",
+        lambda path: (
+            False if path.endswith(("example_inputs", "insitu")) else isdir(path)
+        ),
+    )
     dirs = s._setup_dirs_()
     assert os.path.isfile(dirs["ephemeris"])

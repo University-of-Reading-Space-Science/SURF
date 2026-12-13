@@ -1,7 +1,6 @@
 import numpy as np
-from astropy import units as u
-
 import surf.surf as s
+from astropy import units as u
 
 
 def test_chunked_1d_hydro_materializes_cme_coordinates_once(monkeypatch):
