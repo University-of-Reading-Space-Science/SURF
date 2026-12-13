@@ -4504,15 +4504,26 @@ def add_cmes_to_input_series(
                     # record the CME number
                     isincme[t] = n + 1
 
-            # See if there are any CMEs
-            if not np.all(np.isnan(v_update_cme)):
-                id_max = np.nanargmax(v_update_cme)
+            # Find the index of the largest non-NaN CME velocity.
+            id_max = -1
+            v_max = -np.inf
+
+            for i in range(v_update_cme.size):
+                candidate = v_update_cme[i]
+                if not np.isnan(candidate) and (id_max == -1 or candidate > v_max):
+                    id_max = i
+                    v_max = candidate
+
+            # A CME update exists.
+            if id_max != -1:
                 v[t] = v_update_cme[id_max]
+
                 if compressible and rho is not None:
                     if np.isfinite(rho_update_cme[id_max]):
                         rho[t] = rho_update_cme[id_max]
                     else:
                         raise ValueError("Cannot set CME density in time series as is nan")
+
                 if compressible and temp is not None:
                     if np.isfinite(temp_update_cme[id_max]):
                         temp[t] = temp_update_cme[id_max]
