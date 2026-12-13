@@ -6,20 +6,20 @@ from numba import njit
 from surf.surf import surf_constants
 
 __all__ = [
-    'CompressibleSolver',
-    'create_solver',
-    'benchmark_solvers',
-    'list_available_methods',
-    'K_B_SI',
-    'M_P_SI',
+    "K_B_SI",
+    "M_P_SI",
+    "CompressibleSolver",
+    "benchmark_solvers",
+    "create_solver",
+    "list_available_methods",
 ]
 
 _CONSTANTS = surf_constants()
-K_B_SI = _CONSTANTS['boltzmann_constant']
-M_P_SI = _CONSTANTS['proton_mass']
-SMALL_RHO = _CONSTANTS['min_density']
-SMALL_P = _CONSTANTS['min_pressure']
-NUMBA_CACHE = _CONSTANTS['numba_cache']
+K_B_SI = _CONSTANTS["boltzmann_constant"]
+M_P_SI = _CONSTANTS["proton_mass"]
+SMALL_RHO = _CONSTANTS["min_density"]
+SMALL_P = _CONSTANTS["min_pressure"]
+NUMBA_CACHE = _CONSTANTS["numba_cache"]
 AU_M = 1.496e11
 PUI_REFERENCE_RADIUS_M = AU_M
 PUI_SLOWDOWN_PER_AU = 0.0027
@@ -27,6 +27,7 @@ del _CONSTANTS
 
 
 # Particle advection
+
 
 @njit(cache=NUMBA_CACHE)
 def _advect_cme_particle_huxt(r_p, v_grid, r_grid, dt):
@@ -49,15 +50,25 @@ def _advect_cme_particle_huxt(r_p, v_grid, r_grid, dt):
     dr = r_grid[1] - r_grid[0]
     v_p = np.interp(r_p - 0.5 * dr, r_grid, v_grid)
     r_new = r_p + v_p * dt
-    if r_new > r_grid[-1]:
-        r_new = r_grid[-1]
+    r_new = min(r_new, r_grid[-1])
     return r_new, v_p
 
 
 @njit(cache=NUMBA_CACHE)
-def _advance_particles_huxt_batch(r_particles, v_particles, active, injected,
-                                  injection_times, release_times, behaviors,
-                                  require_positive_time, U, r_grid, time, dt):
+def _advance_particles_huxt_batch(
+    r_particles,
+    v_particles,
+    active,
+    injected,
+    injection_times,
+    release_times,
+    behaviors,
+    require_positive_time,
+    U,
+    r_grid,
+    time,
+    dt,
+):
     """Advance all hydro tracers in one compiled HUXt-style batch.
 
     Parameters
@@ -86,8 +97,7 @@ def _advance_particles_huxt_batch(r_particles, v_particles, active, injected,
     n_grid = r_grid.size
     for particle_id in range(r_particles.size):
         if not injected[particle_id]:
-            time_is_valid = (not require_positive_time[particle_id]
-                             or time > 0.0)
+            time_is_valid = not require_positive_time[particle_id] or time > 0.0
             if time >= injection_times[particle_id] and time_is_valid:
                 r_particles[particle_id] = r_grid[0]
                 active[particle_id] = True
@@ -109,8 +119,7 @@ def _advance_particles_huxt_batch(r_particles, v_particles, active, injected,
         else:
             upper = np.searchsorted(r_grid, sample_r)
             lower = upper - 1
-            weight = ((sample_r - r_grid[lower]) /
-                      (r_grid[upper] - r_grid[lower]))
+            weight = (sample_r - r_grid[lower]) / (r_grid[upper] - r_grid[lower])
             v_lower = U[lower, 1] / U[lower, 0]
             v_upper = U[upper, 1] / U[upper, 0]
             velocity = v_lower + weight * (v_upper - v_lower)
@@ -127,10 +136,21 @@ def _advance_particles_huxt_batch(r_particles, v_particles, active, injected,
 
 @njit(cache=NUMBA_CACHE)
 def _catch_up_particles_huxt_batch(
-        r_particles, v_particles, active, injected, injection_times,
-        release_times, behaviors, require_positive_time, U, r_grid,
-        particle_step_times, particle_step_idx, previous_particle_time,
-        plasma_time):
+    r_particles,
+    v_particles,
+    active,
+    injected,
+    injection_times,
+    release_times,
+    behaviors,
+    require_positive_time,
+    U,
+    r_grid,
+    particle_step_times,
+    particle_step_idx,
+    previous_particle_time,
+    plasma_time,
+):
     """Advance fixed-clock particle steps crossed by a hydro CFL step.
 
     Parameters
@@ -156,20 +176,33 @@ def _catch_up_particles_huxt_batch(
         Next particle-step index and most recent particle time.
     """
     tolerance = 1e-7 * max(1.0, abs(plasma_time))
-    while (particle_step_idx < particle_step_times.size
-           and particle_step_times[particle_step_idx] <= plasma_time + tolerance):
+    while (
+        particle_step_idx < particle_step_times.size
+        and particle_step_times[particle_step_idx] <= plasma_time + tolerance
+    ):
         particle_time = particle_step_times[particle_step_idx]
         particle_dt = particle_time - previous_particle_time
         _advance_particles_huxt_batch(
-            r_particles, v_particles, active, injected, injection_times,
-            release_times, behaviors, require_positive_time, U, r_grid,
-            particle_time, particle_dt)
+            r_particles,
+            v_particles,
+            active,
+            injected,
+            injection_times,
+            release_times,
+            behaviors,
+            require_positive_time,
+            U,
+            r_grid,
+            particle_time,
+            particle_dt,
+        )
         previous_particle_time = particle_time
         particle_step_idx += 1
     return particle_step_idx, previous_particle_time
 
 
 # Boundary conditions
+
 
 def _plasma_boundary(t_grid, v_bc, rho_bc, T_bc, bc_times):
     """Check and tabulate the velocity, density and temperature boundary conditions.
@@ -190,22 +223,27 @@ def _plasma_boundary(t_grid, v_bc, rho_bc, T_bc, bc_times):
     """
     values = (v_bc, rho_bc, T_bc)
     if any(callable(value) for value in values):
-        raise TypeError('Boundary conditions must be numbers, or arrays sampled at bc_times')
+        raise TypeError(
+            "Boundary conditions must be numbers, or arrays sampled at bc_times"
+        )
     if bc_times is None:
         if any(np.ndim(value) != 0 for value in values):
-            raise ValueError('bc_times is required for array boundary conditions')
+            raise ValueError("bc_times is required for array boundary conditions")
         bc_times = [t_grid[0]]
     bc_times = np.ascontiguousarray(bc_times, dtype=float)
     if bc_times.ndim != 1 or np.any(np.diff(bc_times) <= 0):
-        raise ValueError('bc_times must be one-dimensional and strictly increasing')
+        raise ValueError("bc_times must be one-dimensional and strictly increasing")
     tabulated = []
     for value in values:
-        value = np.ascontiguousarray(np.broadcast_to(value, bc_times.shape), dtype=float)
+        value = np.ascontiguousarray(
+            np.broadcast_to(value, bc_times.shape), dtype=float
+        )
         tabulated.append(value)
     return (bc_times, *tabulated)
 
 
 # Equation of state
+
 
 @njit(cache=NUMBA_CACHE)
 def _prim_to_cons(rho, v, p, gamma):
@@ -231,6 +269,7 @@ def _prim_to_cons(rho, v, p, gamma):
 
 # HLLC Riemann solver
 
+
 @njit(cache=NUMBA_CACHE)
 def _riemann_hllc(rho_l, mom_l, E_l, rho_r, mom_r, E_r, gamma):
     """Return the HLLC interface flux for two conserved states.
@@ -254,13 +293,13 @@ def _riemann_hllc(rho_l, mom_l, E_l, rho_r, mom_r, E_r, gamma):
     # Left state primitives
     rho_l = max(U_l0, SMALL_RHO)
     v_l = mom_l / rho_l
-    p_l = max((E_l - 0.5*rho_l*v_l**2) * (gamma - 1.0), SMALL_P)
+    p_l = max((E_l - 0.5 * rho_l * v_l**2) * (gamma - 1.0), SMALL_P)
     c_l = np.sqrt(gamma * p_l / rho_l)
 
     # Right state primitives
     rho_r = max(U_r0, SMALL_RHO)
     v_r = mom_r / rho_r
-    p_r = max((E_r - 0.5*rho_r*v_r**2) * (gamma - 1.0), SMALL_P)
+    p_r = max((E_r - 0.5 * rho_r * v_r**2) * (gamma - 1.0), SMALL_P)
     c_r = np.sqrt(gamma * p_r / rho_r)
 
     # Wave speed estimates
@@ -279,25 +318,35 @@ def _riemann_hllc(rho_l, mom_l, E_l, rho_r, mom_r, E_r, gamma):
     if abs(denom) < 1e-14:
         S_c = 0.5 * (v_l + v_r)
     else:
-        S_c = (p_r - p_l + rho_l * v_l * (S_l - v_l) - rho_r * v_r * (S_r - v_r)) / denom
+        S_c = (
+            p_r - p_l + rho_l * v_l * (S_l - v_l) - rho_r * v_r * (S_r - v_r)
+        ) / denom
 
     if S_c >= 0:
         # Left star state
         factor = rho_l * (S_l - v_l) / (S_l - S_c)
         U_star_0 = factor
         U_star_1 = factor * S_c
-        U_star_2 = factor * (E_l/rho_l + (S_c - v_l) * (S_c + p_l/(rho_l*(S_l - v_l))))
-        return (rho_l * v_l + S_l * (U_star_0 - U_l0),
-                rho_l * v_l * v_l + p_l + S_l * (U_star_1 - mom_l),
-                (E_l + p_l) * v_l + S_l * (U_star_2 - E_l))
+        U_star_2 = factor * (
+            E_l / rho_l + (S_c - v_l) * (S_c + p_l / (rho_l * (S_l - v_l)))
+        )
+        return (
+            rho_l * v_l + S_l * (U_star_0 - U_l0),
+            rho_l * v_l * v_l + p_l + S_l * (U_star_1 - mom_l),
+            (E_l + p_l) * v_l + S_l * (U_star_2 - E_l),
+        )
     # Right star state
     factor = rho_r * (S_r - v_r) / (S_r - S_c)
     U_star_0 = factor
     U_star_1 = factor * S_c
-    U_star_2 = factor * (E_r/rho_r + (S_c - v_r) * (S_c + p_r/(rho_r*(S_r - v_r))))
-    return (rho_r * v_r + S_r * (U_star_0 - U_r0),
-            rho_r * v_r * v_r + p_r + S_r * (U_star_1 - mom_r),
-            (E_r + p_r) * v_r + S_r * (U_star_2 - E_r))
+    U_star_2 = factor * (
+        E_r / rho_r + (S_c - v_r) * (S_c + p_r / (rho_r * (S_r - v_r)))
+    )
+    return (
+        rho_r * v_r + S_r * (U_star_0 - U_r0),
+        rho_r * v_r * v_r + p_r + S_r * (U_star_1 - mom_r),
+        (E_r + p_r) * v_r + S_r * (U_star_2 - E_r),
+    )
 
 
 @njit(cache=NUMBA_CACHE)
@@ -320,10 +369,12 @@ def _set_flux(fluxes, i, U_l, U_r, gamma):
     None
     """
     fluxes[i, 0], fluxes[i, 1], fluxes[i, 2] = _riemann_hllc(
-        U_l[0], U_l[1], U_l[2], U_r[0], U_r[1], U_r[2], gamma)
+        U_l[0], U_l[1], U_l[2], U_r[0], U_r[1], U_r[2], gamma
+    )
 
 
 # Reconstruction
+
 
 @njit(cache=NUMBA_CACHE)
 def _mc_limiter(a, b):
@@ -366,8 +417,8 @@ def _compute_fluxes_pcm(U, nr, gamma, fluxes):
     """
     _set_flux(fluxes, 0, U[0], U[0], gamma)
     for i in range(1, nr):
-        _set_flux(fluxes, i, U[i-1], U[i], gamma)
-    _set_flux(fluxes, nr, U[nr-1], U[nr-1], gamma)
+        _set_flux(fluxes, i, U[i - 1], U[i], gamma)
+    _set_flux(fluxes, nr, U[nr - 1], U[nr - 1], gamma)
 
 
 @njit(cache=NUMBA_CACHE)
@@ -401,7 +452,8 @@ def _plm_face_flux(fluxes, i, q_l, dq_l, q_r, dq_r, gamma):
     U_l = _prim_to_cons(rho_l, v_l, p_l, gamma)
     U_r = _prim_to_cons(rho_r, v_r, p_r, gamma)
     fluxes[i, 0], fluxes[i, 1], fluxes[i, 2] = _riemann_hllc(
-        U_l[0], U_l[1], U_l[2], U_r[0], U_r[1], U_r[2], gamma)
+        U_l[0], U_l[1], U_l[2], U_r[0], U_r[1], U_r[2], gamma
+    )
 
 
 @njit(cache=NUMBA_CACHE)
@@ -446,48 +498,75 @@ def _compute_fluxes_plm(U, nr, gamma, fluxes, q_all, q_valid):
         else:
             q0 = (q_all[0, 0], q_all[0, 1], q_all[0, 2])
             q1 = (q_all[1, 0], q_all[1, 1], q_all[1, 2])
-            slope_0 = (q_all[1, 0] - q_all[0, 0], q_all[1, 1] - q_all[0, 1],
-                       q_all[1, 2] - q_all[0, 2])
-            dq_1 = (_mc_limiter(q_all[1, 0] - q_all[0, 0], q_all[2, 0] - q_all[1, 0]),
-                    _mc_limiter(q_all[1, 1] - q_all[0, 1], q_all[2, 1] - q_all[1, 1]),
-                    _mc_limiter(q_all[1, 2] - q_all[0, 2], q_all[2, 2] - q_all[1, 2]))
+            slope_0 = (
+                q_all[1, 0] - q_all[0, 0],
+                q_all[1, 1] - q_all[0, 1],
+                q_all[1, 2] - q_all[0, 2],
+            )
+            dq_1 = (
+                _mc_limiter(q_all[1, 0] - q_all[0, 0], q_all[2, 0] - q_all[1, 0]),
+                _mc_limiter(q_all[1, 1] - q_all[0, 1], q_all[2, 1] - q_all[1, 1]),
+                _mc_limiter(q_all[1, 2] - q_all[0, 2], q_all[2, 2] - q_all[1, 2]),
+            )
             _plm_face_flux(fluxes, 1, q0, slope_0, q1, dq_1, gamma)
 
     # Standard internal interfaces
     for i in range(2, nr):
         idx = i - 1  # left cell of interface
-        if q_valid[idx-1] == 0 or q_valid[idx] == 0 or q_valid[idx+1] == 0:
-            _set_flux(fluxes, i, U[idx], U[idx+1], gamma)
+        if q_valid[idx - 1] == 0 or q_valid[idx] == 0 or q_valid[idx + 1] == 0:
+            _set_flux(fluxes, i, U[idx], U[idx + 1], gamma)
             continue
-        dq_l = (_mc_limiter(q_all[idx, 0] - q_all[idx-1, 0], q_all[idx+1, 0] - q_all[idx, 0]),
-                _mc_limiter(q_all[idx, 1] - q_all[idx-1, 1], q_all[idx+1, 1] - q_all[idx, 1]),
-                _mc_limiter(q_all[idx, 2] - q_all[idx-1, 2], q_all[idx+1, 2] - q_all[idx, 2]))
+        dq_l = (
+            _mc_limiter(
+                q_all[idx, 0] - q_all[idx - 1, 0], q_all[idx + 1, 0] - q_all[idx, 0]
+            ),
+            _mc_limiter(
+                q_all[idx, 1] - q_all[idx - 1, 1], q_all[idx + 1, 1] - q_all[idx, 1]
+            ),
+            _mc_limiter(
+                q_all[idx, 2] - q_all[idx - 1, 2], q_all[idx + 1, 2] - q_all[idx, 2]
+            ),
+        )
         if idx < nr - 2:
-            dq_r = (_mc_limiter(q_all[idx+1, 0] - q_all[idx, 0],
-                                q_all[idx+2, 0] - q_all[idx+1, 0]),
-                    _mc_limiter(q_all[idx+1, 1] - q_all[idx, 1],
-                                q_all[idx+2, 1] - q_all[idx+1, 1]),
-                    _mc_limiter(q_all[idx+1, 2] - q_all[idx, 2],
-                                q_all[idx+2, 2] - q_all[idx+1, 2]))
+            dq_r = (
+                _mc_limiter(
+                    q_all[idx + 1, 0] - q_all[idx, 0],
+                    q_all[idx + 2, 0] - q_all[idx + 1, 0],
+                ),
+                _mc_limiter(
+                    q_all[idx + 1, 1] - q_all[idx, 1],
+                    q_all[idx + 2, 1] - q_all[idx + 1, 1],
+                ),
+                _mc_limiter(
+                    q_all[idx + 1, 2] - q_all[idx, 2],
+                    q_all[idx + 2, 2] - q_all[idx + 1, 2],
+                ),
+            )
         else:
             dq_r = (0.0, 0.0, 0.0)
         q_l = (q_all[idx, 0], q_all[idx, 1], q_all[idx, 2])
-        q_r = (q_all[idx+1, 0], q_all[idx+1, 1], q_all[idx+1, 2])
+        q_r = (q_all[idx + 1, 0], q_all[idx + 1, 1], q_all[idx + 1, 2])
         _plm_face_flux(fluxes, i, q_l, dq_l, q_r, dq_r, gamma)
 
     # Outer boundary - 2nd order extrapolation
     if nr >= 2:
-        rho_f = max(q_all[nr-1, 0] + 0.5 * (q_all[nr-1, 0] - q_all[nr-2, 0]), SMALL_RHO)
-        v_f = q_all[nr-1, 1] + 0.5 * (q_all[nr-1, 1] - q_all[nr-2, 1])
-        p_f = max(q_all[nr-1, 2] + 0.5 * (q_all[nr-1, 2] - q_all[nr-2, 2]), SMALL_P)
+        rho_f = max(
+            q_all[nr - 1, 0] + 0.5 * (q_all[nr - 1, 0] - q_all[nr - 2, 0]), SMALL_RHO
+        )
+        v_f = q_all[nr - 1, 1] + 0.5 * (q_all[nr - 1, 1] - q_all[nr - 2, 1])
+        p_f = max(
+            q_all[nr - 1, 2] + 0.5 * (q_all[nr - 1, 2] - q_all[nr - 2, 2]), SMALL_P
+        )
         U_f = _prim_to_cons(rho_f, v_f, p_f, gamma)
         fluxes[nr, 0], fluxes[nr, 1], fluxes[nr, 2] = _riemann_hllc(
-            U_f[0], U_f[1], U_f[2], U_f[0], U_f[1], U_f[2], gamma)
+            U_f[0], U_f[1], U_f[2], U_f[0], U_f[1], U_f[2], gamma
+        )
     else:
-        _set_flux(fluxes, nr, U[nr-1], U[nr-1], gamma)
+        _set_flux(fluxes, nr, U[nr - 1], U[nr - 1], gamma)
 
 
 # Time integration
+
 
 @njit(cache=NUMBA_CACHE)
 def _get_dt(U, nr, min_dx, gamma, cfl):
@@ -517,8 +596,7 @@ def _get_dt(U, nr, min_dx, gamma, cfl):
         p = max(rho * eint * (gamma - 1.0), SMALL_P)
         c = np.sqrt(gamma * p / rho)
         speed = abs(v) + c
-        if speed > max_speed:
-            max_speed = speed
+        max_speed = max(max_speed, speed)
 
     if max_speed == 0:
         return 1.0
@@ -566,7 +644,9 @@ def _apply_pui_source(U, r, nr, dt, enabled):
 
 
 @njit(cache=NUMBA_CACHE)
-def _step_euler(U, U_new, U_bc, nr, A, V, r, dt, gamma, use_plm, pui, fluxes, q_all, q_valid):
+def _step_euler(
+    U, U_new, U_bc, nr, A, V, r, dt, gamma, use_plm, pui, fluxes, q_all, q_valid
+):
     """Take an Euler step including spherical geometry and PUI forcing.
 
     Parameters
@@ -607,11 +687,11 @@ def _step_euler(U, U_new, U_bc, nr, A, V, r, dt, gamma, use_plm, pui, fluxes, q_
         v = U[i, 1] / rho
         eint = (U[i, 2] - 0.5 * rho * v * v) / rho
         p = max(rho * eint * (gamma - 1.0), SMALL_P)
-        S_mom = p * (A[i+1] - A[i]) / V[i]
+        S_mom = p * (A[i + 1] - A[i]) / V[i]
 
         inv_V = 1.0 / V[i]
         for j in range(3):
-            dUdt = -(A[i+1] * fluxes[i+1, j] - A[i] * fluxes[i, j]) * inv_V
+            dUdt = -(A[i + 1] * fluxes[i + 1, j] - A[i] * fluxes[i, j]) * inv_V
             if j == 1:
                 dUdt += S_mom
             U_new[i, j] = U[i, j] + dt * dUdt
@@ -625,10 +705,40 @@ def _step_euler(U, U_new, U_bc, nr, A, V, r, dt, gamma, use_plm, pui, fluxes, q_
 
 
 @njit(cache=NUMBA_CACHE, nogil=True)
-def _run_hydro(U, time, t_grid, bc_times, bc_v, bc_rho, bc_T, r, A, V, min_dx, gamma, cfl,
-               use_plm, rk2, pui, p_r, p_v, p_active, p_injected, p_inj_times, p_rel_times,
-               p_behaviors, p_positive_time, p_step_times, v_out, rho_out, T_out,
-               rec_r, rec_v, rec_t, rec_on):
+def _run_hydro(
+    U,
+    time,
+    t_grid,
+    bc_times,
+    bc_v,
+    bc_rho,
+    bc_T,
+    r,
+    A,
+    V,
+    min_dx,
+    gamma,
+    cfl,
+    use_plm,
+    rk2,
+    pui,
+    p_r,
+    p_v,
+    p_active,
+    p_injected,
+    p_inj_times,
+    p_rel_times,
+    p_behaviors,
+    p_positive_time,
+    p_step_times,
+    v_out,
+    rho_out,
+    T_out,
+    rec_r,
+    rec_v,
+    rec_t,
+    rec_on,
+):
     """Advance the hydrodynamic solution through every output time.
 
     Parameters
@@ -672,13 +782,28 @@ def _run_hydro(U, time, t_grid, bc_times, bc_v, bc_rho, bc_T, r, A, V, min_dx, g
     q_all = np.empty((nr, 3))
     q_valid = np.empty(nr, dtype=np.int32)
 
-    p_step_idx = np.searchsorted(p_step_times, time, side='right')
+    p_step_idx = np.searchsorted(p_step_times, time, side="right")
     previous_particle_time = time
 
     t_idx = 0
     if abs(t_grid[0] - time) < 1e-5:
-        _hydro_snapshot(U, nr, gamma, time, 0, v_out, rho_out, T_out,
-                        p_r, p_v, p_active, rec_r, rec_v, rec_t, rec_on)
+        _hydro_snapshot(
+            U,
+            nr,
+            gamma,
+            time,
+            0,
+            v_out,
+            rho_out,
+            T_out,
+            p_r,
+            p_v,
+            p_active,
+            rec_r,
+            rec_v,
+            rec_t,
+            rec_on,
+        )
         t_idx = 1
 
     while t_idx < nt:
@@ -698,37 +823,123 @@ def _run_hydro(U, time, t_grid, bc_times, bc_v, bc_rho, bc_T, r, A, V, min_dx, g
 
             if rk2:
                 # Heun's method: average the state with the result of two Euler steps
-                _step_euler(U, U1, U_bc, nr, A, V, r, dt, gamma, use_plm, pui,
-                            fluxes, q_all, q_valid)
-                _step_euler(U1, U2, U_bc, nr, A, V, r, dt, gamma, use_plm, pui,
-                            fluxes, q_all, q_valid)
+                _step_euler(
+                    U,
+                    U1,
+                    U_bc,
+                    nr,
+                    A,
+                    V,
+                    r,
+                    dt,
+                    gamma,
+                    use_plm,
+                    pui,
+                    fluxes,
+                    q_all,
+                    q_valid,
+                )
+                _step_euler(
+                    U1,
+                    U2,
+                    U_bc,
+                    nr,
+                    A,
+                    V,
+                    r,
+                    dt,
+                    gamma,
+                    use_plm,
+                    pui,
+                    fluxes,
+                    q_all,
+                    q_valid,
+                )
                 for i in range(nr):
                     for j in range(3):
                         U[i, j] = 0.5 * (U[i, j] + U2[i, j])
                 U[0, 0], U[0, 1], U[0, 2] = U_bc
             else:
-                _step_euler(U, U1, U_bc, nr, A, V, r, dt, gamma, use_plm, pui,
-                            fluxes, q_all, q_valid)
+                _step_euler(
+                    U,
+                    U1,
+                    U_bc,
+                    nr,
+                    A,
+                    V,
+                    r,
+                    dt,
+                    gamma,
+                    use_plm,
+                    pui,
+                    fluxes,
+                    q_all,
+                    q_valid,
+                )
                 U[:, :] = U1
             time += dt
 
-            if (p_r.size
-                    and p_step_idx < p_step_times.size
-                    and p_step_times[p_step_idx] <= time + 1e-7 * max(1.0, abs(time))):
+            if (
+                p_r.size
+                and p_step_idx < p_step_times.size
+                and p_step_times[p_step_idx] <= time + 1e-7 * max(1.0, abs(time))
+            ):
                 p_step_idx, previous_particle_time = _catch_up_particles_huxt_batch(
-                    p_r, p_v, p_active, p_injected, p_inj_times, p_rel_times,
-                    p_behaviors, p_positive_time, U, r, p_step_times,
-                    p_step_idx, previous_particle_time, time)
+                    p_r,
+                    p_v,
+                    p_active,
+                    p_injected,
+                    p_inj_times,
+                    p_rel_times,
+                    p_behaviors,
+                    p_positive_time,
+                    U,
+                    r,
+                    p_step_times,
+                    p_step_idx,
+                    previous_particle_time,
+                    time,
+                )
 
-        _hydro_snapshot(U, nr, gamma, time, t_idx, v_out, rho_out, T_out,
-                        p_r, p_v, p_active, rec_r, rec_v, rec_t, rec_on)
+        _hydro_snapshot(
+            U,
+            nr,
+            gamma,
+            time,
+            t_idx,
+            v_out,
+            rho_out,
+            T_out,
+            p_r,
+            p_v,
+            p_active,
+            rec_r,
+            rec_v,
+            rec_t,
+            rec_on,
+        )
         t_idx += 1
     return time
 
 
 @njit(cache=NUMBA_CACHE)
-def _hydro_snapshot(U, nr, gamma, time, t_idx, v_out, rho_out, T_out,
-                    p_r, p_v, p_active, rec_r, rec_v, rec_t, rec_on):
+def _hydro_snapshot(
+    U,
+    nr,
+    gamma,
+    time,
+    t_idx,
+    v_out,
+    rho_out,
+    T_out,
+    p_r,
+    p_v,
+    p_active,
+    rec_r,
+    rec_v,
+    rec_t,
+    rec_on,
+):
     """Store the plasma fields and active tracers at an output time.
 
     Parameters
@@ -809,9 +1020,16 @@ class CompressibleSolver:
         Retained for compatibility; the solver does not write terminal output.
     """
 
-    def __init__(self, r_grid, gamma=1.5, cfl=None,
-                 reconstruction='plm', time_integration='euler',
-                 verbose=False, pui=False):
+    def __init__(
+        self,
+        r_grid,
+        gamma=1.5,
+        cfl=None,
+        reconstruction="plm",
+        time_integration="euler",
+        verbose=False,
+        pui=False,
+    ):
         """Initialise a hydrodynamic solver.
 
         Parameters
@@ -844,7 +1062,7 @@ class CompressibleSolver:
 
         # Set CFL based on reconstruction order
         if cfl is None:
-            self.cfl = 0.4 if self.reconstruction == 'plm' else 0.8
+            self.cfl = 0.4 if self.reconstruction == "plm" else 0.8
         else:
             self.cfl = cfl
 
@@ -858,7 +1076,7 @@ class CompressibleSolver:
 
         # Interface areas and cell volumes (spherical geometry)
         self.A = 4.0 * np.pi * self.r_int**2
-        self.V = 4.0/3.0 * np.pi * (self.r_int[1:]**3 - self.r_int[:-1]**3)
+        self.V = 4.0 / 3.0 * np.pi * (self.r_int[1:] ** 3 - self.r_int[:-1] ** 3)
 
         # State array [rho, rho*v, E]
         self.U = np.zeros((self.nr, 3))
@@ -905,15 +1123,39 @@ class CompressibleSolver:
             ``self.U`` and ``self.time`` are updated.
         """
         self.time = _run_hydro(
-            self.U, self.time, t_grid, *boundary, self.r, self.A, self.V, self.min_dx,
-            self.gamma, self.cfl, self.reconstruction == 'plm',
-            self.time_integration == 'rk2', self.pui, *particles, *outputs)
+            self.U,
+            self.time,
+            t_grid,
+            *boundary,
+            self.r,
+            self.A,
+            self.V,
+            self.min_dx,
+            self.gamma,
+            self.cfl,
+            self.reconstruction == "plm",
+            self.time_integration == "rk2",
+            self.pui,
+            *particles,
+            *outputs,
+        )
 
-    def solve(self, t_grid, v_bc, rho_bc, T_bc, bc_times=None,
-              num_particles=None, particle_injection_rate=None, particle_release_rate=None,
-              particle_initial_positions=None,
-              v_init=None, rho_init=None, T_init=None,
-              particle_step_times=None):
+    def solve(
+        self,
+        t_grid,
+        v_bc,
+        rho_bc,
+        T_bc,
+        bc_times=None,
+        num_particles=None,
+        particle_injection_rate=None,
+        particle_release_rate=None,
+        particle_initial_positions=None,
+        v_init=None,
+        rho_init=None,
+        T_init=None,
+        particle_step_times=None,
+    ):
         """Run the solver and optional tracers over an output-time grid.
 
         Parameters
@@ -983,18 +1225,22 @@ class CompressibleSolver:
         groups = {}
         for group_name, n_p in num_particles.items():
             inj_times = list(particle_injection_rate[group_name])
-            rel_times = (particle_release_rate[group_name]
-                         if particle_release_rate and group_name in particle_release_rate
-                         else inj_times)
-            is_cme = 'cme' in group_name.lower()
+            rel_times = (
+                particle_release_rate[group_name]
+                if particle_release_rate and group_name in particle_release_rate
+                else inj_times
+            )
+            is_cme = "cme" in group_name.lower()
             initial_positions = list(
                 particle_initial_positions.get(group_name, [])
-                if particle_initial_positions else [])
+                if particle_initial_positions
+                else []
+            )
             groups[group_name] = {
-                'n_particles': n_p,
-                'injection_times': inj_times,
-                'release_times': rel_times,
-                'start': len(p_r),
+                "n_particles": n_p,
+                "injection_times": inj_times,
+                "release_times": rel_times,
+                "start": len(p_r),
             }
             for particle_id in range(n_p):
                 has_initial = particle_id < len(initial_positions)
@@ -1011,31 +1257,42 @@ class CompressibleSolver:
         if particle_step_times is None:
             particle_step_times = t_grid
         particles = (
-            np.asarray(p_r, dtype=float), np.asarray(p_v, dtype=float),
-            p_active, p_active.copy(),
-            np.asarray(p_inj_times, dtype=float), np.asarray(p_rel_times, dtype=float),
-            np.asarray(p_behaviors, dtype=np.int64), np.asarray(p_positive_time, dtype=bool),
-            np.ascontiguousarray(particle_step_times, dtype=float))
+            np.asarray(p_r, dtype=float),
+            np.asarray(p_v, dtype=float),
+            p_active,
+            p_active.copy(),
+            np.asarray(p_inj_times, dtype=float),
+            np.asarray(p_rel_times, dtype=float),
+            np.asarray(p_behaviors, dtype=np.int64),
+            np.asarray(p_positive_time, dtype=bool),
+            np.ascontiguousarray(particle_step_times, dtype=float),
+        )
 
         nt = len(t_grid)
         n_tracers = len(p_r)
-        outputs = (np.zeros((nt, self.nr)), np.zeros((nt, self.nr)), np.zeros((nt, self.nr)),
-                   np.full((n_tracers, nt), np.nan), np.full((n_tracers, nt), np.nan),
-                   np.full((n_tracers, nt), np.nan), np.zeros((n_tracers, nt), dtype=bool))
+        outputs = (
+            np.zeros((nt, self.nr)),
+            np.zeros((nt, self.nr)),
+            np.zeros((nt, self.nr)),
+            np.full((n_tracers, nt), np.nan),
+            np.full((n_tracers, nt), np.nan),
+            np.full((n_tracers, nt), np.nan),
+            np.zeros((n_tracers, nt), dtype=bool),
+        )
         self._run(t_grid, boundary, particles, outputs)
         v_out, rho_out, T_out, rec_r, rec_v, rec_t, rec_on = outputs
 
         results = {
-            't': t_grid,
-            'r': self.r,
-            'v': v_out,
-            'rho': rho_out,
-            'T': T_out,
-            'solver_info': {
-                'reconstruction': self.reconstruction,
-                'time_integration': self.time_integration,
-                'pui': self.pui,
-            }
+            "t": t_grid,
+            "r": self.r,
+            "v": v_out,
+            "rho": rho_out,
+            "T": T_out,
+            "solver_info": {
+                "reconstruction": self.reconstruction,
+                "time_integration": self.time_integration,
+                "pui": self.pui,
+            },
         }
 
         # Each tracer's trajectory holds the output times at which it was active,
@@ -1043,27 +1300,28 @@ class CompressibleSolver:
         if groups:
             p_active, p_injected = particles[2], particles[3]
             for group in groups.values():
-                start = group.pop('start')
-                stop = start + group['n_particles']
+                start = group.pop("start")
+                stop = start + group["n_particles"]
                 lengths = [int(np.count_nonzero(rec_on[k])) for k in range(start, stop)]
                 max_len = max(lengths, default=0)
-                for key, record in (('r', rec_r), ('v', rec_v), ('t', rec_t)):
+                for key, record in (("r", rec_r), ("v", rec_v), ("t", rec_t)):
                     trajectories = np.full((len(lengths), max_len), np.nan)
                     for row, k in enumerate(range(start, stop)):
-                        trajectories[row, :lengths[row]] = record[k, rec_on[k]]
+                        trajectories[row, : lengths[row]] = record[k, rec_on[k]]
                     group[key] = trajectories
-                group['t_inject'] = np.array(group['injection_times'])
-                group['active'] = p_active[start:stop]
-                group['particles_injected'] = int(np.sum(p_injected[start:stop]))
-            results['particles'] = {'groups': groups}
+                group["t_inject"] = np.array(group["injection_times"])
+                group["active"] = p_active[start:stop]
+                group["particles_injected"] = int(np.sum(p_injected[start:stop]))
+            results["particles"] = {"groups": groups}
 
         return results
 
 
-def create_solver(r_grid, gamma=1.5, method='hllc-plm', cfl=None, verbose=False,
-                  pui=False):
+def create_solver(
+    r_grid, gamma=1.5, method="hllc-plm", cfl=None, verbose=False, pui=False
+):
     """Create a configured hydrodynamic solver.
-    
+
     Parameters
     ----------
     r_grid : ndarray
@@ -1078,28 +1336,33 @@ def create_solver(r_grid, gamma=1.5, method='hllc-plm', cfl=None, verbose=False,
         Retained for compatibility; solvers do not write terminal output.
     pui : bool, optional
         Apply empirical pick-up-ion deceleration to hydrodynamic solutions.
-        
+
     Returns
     -------
     CompressibleSolver
         Configured solver.
     """
-    parts = method.lower().split('-')
-    
-    reconstruction = parts[1] if len(parts) > 1 else 'plm'
-    time_int = parts[2] if len(parts) > 2 else 'euler'
-    
+    parts = method.lower().split("-")
+
+    reconstruction = parts[1] if len(parts) > 1 else "plm"
+    time_int = parts[2] if len(parts) > 2 else "euler"
+
     return CompressibleSolver(
-        r_grid, gamma=gamma, cfl=cfl,
+        r_grid,
+        gamma=gamma,
+        cfl=cfl,
         reconstruction=reconstruction,
-        time_integration=time_int, verbose=verbose, pui=pui
+        time_integration=time_int,
+        verbose=verbose,
+        pui=pui,
     )
 
 
-def benchmark_solvers(r_grid, t_end, v_bc, rho_bc, T_bc, gamma=1.5,
-                      methods=None, reference='hllc-plm-rk2'):
+def benchmark_solvers(
+    r_grid, t_end, v_bc, rho_bc, T_bc, gamma=1.5, methods=None, reference="hllc-plm-rk2"
+):
     """Compare solver configurations on a constant-boundary problem.
-    
+
     Parameters
     ----------
     r_grid : ndarray
@@ -1114,65 +1377,67 @@ def benchmark_solvers(r_grid, t_end, v_bc, rho_bc, T_bc, gamma=1.5,
         Method strings to compare.
     reference : str, optional
         Method used as the error reference.
-        
+
     Returns
     -------
     dict
         Results, timings, and errors by method.
     """
     import time as time_module
-    
+
     if methods is None:
         methods = [
-            'hllc-pcm',
-            'hllc-plm',
-            'hllc-plm-rk2',
+            "hllc-pcm",
+            "hllc-plm",
+            "hllc-plm-rk2",
         ]
-    
+
     dt_out = t_end / 100
     t_grid = np.arange(0, t_end + dt_out, dt_out)
-    
+
     results = {}
-    
+
     print(f"Running reference: {reference}")
     solver = create_solver(r_grid, gamma=gamma, method=reference, verbose=False)
     t0 = time_module.time()
     ref_result = solver.solve(t_grid, v_bc, rho_bc, T_bc)
     ref_time = time_module.time() - t0
     results[reference] = {
-        'result': ref_result,
-        'time': ref_time,
-        'error_v': 0.0,
-        'error_rho': 0.0,
+        "result": ref_result,
+        "time": ref_time,
+        "error_v": 0.0,
+        "error_rho": 0.0,
     }
-    
+
     for method in methods:
         if method == reference:
             continue
-            
+
         print(f"Running: {method}")
         solver = create_solver(r_grid, gamma=gamma, method=method, verbose=False)
         t0 = time_module.time()
         result = solver.solve(t_grid, v_bc, rho_bc, T_bc)
         elapsed = time_module.time() - t0
-        
-        error_v = np.sqrt(np.mean((result['v'][-1] - ref_result['v'][-1])**2))
-        error_rho = np.sqrt(np.mean((result['rho'][-1] - ref_result['rho'][-1])**2))
-        
+
+        error_v = np.sqrt(np.mean((result["v"][-1] - ref_result["v"][-1]) ** 2))
+        error_rho = np.sqrt(np.mean((result["rho"][-1] - ref_result["rho"][-1]) ** 2))
+
         results[method] = {
-            'result': result,
-            'time': elapsed,
-            'error_v': error_v,
-            'error_rho': error_rho,
+            "result": result,
+            "time": elapsed,
+            "error_v": error_v,
+            "error_rho": error_rho,
         }
-    
-    print("\n" + "="*70)
+
+    print("\n" + "=" * 70)
     print(f"{'Method':<20} {'Time (s)':<12} {'Error v':<15} {'Error rho':<15}")
-    print("="*70)
+    print("=" * 70)
     for method, data in results.items():
-        print(f"{method:<20} {data['time']:<12.3f} {data['error_v']:<15.2e} "
-              f"{data['error_rho']:<15.2e}")
-    
+        print(
+            f"{method:<20} {data['time']:<12.3f} {data['error_v']:<15.2e} "
+            f"{data['error_rho']:<15.2e}"
+        )
+
     return results
 
 
@@ -1200,9 +1465,9 @@ create_solver() methods:
   Defaults: hllc-plm uses Euler.
     
 SURF() defaults to the incompressible huxt solver.""")
-    
+
     return {
-        'physics': ['hydro'],
-        'reconstruction': ['pcm', 'plm'],
-        'time_integrator': ['euler', 'rk2'],
+        "physics": ["hydro"],
+        "reconstruction": ["pcm", "plm"],
+        "time_integrator": ["euler", "rk2"],
     }
