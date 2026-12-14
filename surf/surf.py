@@ -891,8 +891,9 @@ class SURF:
                      'hydro-pcm-pui': Compressible HLLC+PCM with pick-up ion deceleration
                      'hydro-2d': Compressible HLLC+PLM solver in radius and longitude. The
                                  longitudes are solved together, with a tangential velocity
-                                 stored in vt_grid. Needs frame='sidereal', latitude=0 and
-                                 the full range of longitudes.
+                                 stored in vt_grid. Needs frame='sidereal' and latitude=0.
+                                 With lon_start and lon_stop, the two sides of the range of
+                                 longitudes are open boundaries.
                      'mhd': Ideal MHD with HLL+PLM+RK2 and physical vector fields
                      'mhd-pcm': Ideal MHD with HLL+PCM+Euler
             spinup: If True (default), run a spin-up period before t = 0 so the solar wind fills
@@ -1002,17 +1003,16 @@ class SURF:
         # Set up the latitude
         self.latitude = latitude.to(u.rad)
 
-        # The 2D solver's equations are for an inertial frame and the equatorial plane,
-        # and its longitudes are periodic.
+        # The 2D solver's equations are for an inertial frame and the equatorial plane
         if self.solver_2d:
             if self.frame != "sidereal":
                 raise ValueError(f"The '{solver}' solver requires frame='sidereal'")
             if self.latitude != 0 * u.rad:
                 raise ValueError(f"The '{solver}' solver requires latitude=0")
-            if self.nlon != self.nlon_full:
+            if self.nlon == 1:
                 raise ValueError(
-                    f"The '{solver}' solver requires the full range of longitudes, "
-                    "without lon_out, lon_start or lon_stop"
+                    f"The '{solver}' solver requires more than one longitude. "
+                    "Use 'hydro' with lon_out"
                 )
 
         # Set up the time grid. The spin-up (buffer) period is long enough for the slowest
@@ -2197,6 +2197,8 @@ class SURF:
             r_grid=rgrid_km,
             gamma=self.gamma,
             riemann=_compressible_method_from_solver(self.solver),
+            lon=self.lon.to_value(u.rad),
+            dlon=self.dlon.to_value(u.rad),
             tracers=[lon_tracers[:4] for lon_tracers in tracers],
             **initial,
         )
@@ -4496,6 +4498,8 @@ def solve_plane_compressible(
     r_grid,
     gamma=1.5,
     riemann="hllc-plm-rk2",
+    lon=None,
+    dlon=None,
     tracers=None,
     v_init_kms=None,
     rho_init_kgm3=None,
@@ -4527,6 +4531,12 @@ def solve_plane_compressible(
         Adiabatic index (default: 1.5)
     riemann : str, optional
         Method string of the form 'hllc-{pcm|plm}[-{euler|rk2}]' (default: 'hllc-plm-rk2')
+    lon : array, optional
+        Longitudes of the solved cells in radians, shape (nlon,). Needed for a limited
+        range of longitudes, whose two sides are open boundaries. By default the
+        longitudes are equally spaced around 360 degrees.
+    dlon : float, optional
+        Width of a cell in longitude, in radians. Required with lon.
     tracers : list, optional
         For each longitude, None or the (num_particles, particle_injection_rate,
         particle_release_rate, particle_initial_positions) dictionaries of its tracer
@@ -4585,6 +4595,8 @@ def solve_plane_compressible(
         cfl=0.7 if "plm" in riemann else 0.8,
         reconstruction=parts[1] if len(parts) > 1 else "plm",
         time_integration=parts[2] if len(parts) > 2 else "euler",
+        lon=lon,
+        dphi=dlon,
     )
     results = solver.solve(
         t_grid=t_grid,

@@ -1662,7 +1662,7 @@ def _radial_fluxes_2d(q, nr, gamma, use_plm, slopes, fluxes):
 
 
 @njit(cache=NUMBA_CACHE)
-def _azimuthal_fluxes_2d(q, i, gamma, use_plm, slopes, fluxes):
+def _azimuthal_fluxes_2d(q, i, gamma, use_plm, left, right, slopes, fluxes):
     """Compute the fluxes through the longitude faces of one radial shell.
 
     Parameters
@@ -1675,11 +1675,14 @@ def _azimuthal_fluxes_2d(q, i, gamma, use_plm, slopes, fluxes):
         Adiabatic index.
     use_plm : bool
         Whether to use PLM reconstruction.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
     slopes : ndarray
         Work array, with shape (nlon, 4).
     fluxes : ndarray
-        Fluxes through the nlon faces, filled in place. Face j lies between
-        longitudes j - 1 and j, and longitude is periodic.
+        Fluxes, with shape (2 * nlon, 4), filled in place. Entry j is the face on
+        the left of longitude j. Entry nlon + j is the face on its right, and is
+        only filled at an open side.
 
     Returns
     -------
@@ -1687,10 +1690,11 @@ def _azimuthal_fluxes_2d(q, i, gamma, use_plm, slopes, fluxes):
     """
     nlon = q.shape[0]
     for j in range(nlon):
-        jm = j - 1 if j > 0 else nlon - 1
-        jp = j + 1 if j < nlon - 1 else 0
+        jm = left[j]
+        jp = right[j]
         for k in range(4):
-            if use_plm:
+            # The state beyond an open side is the cell's own, leaving no slope
+            if use_plm and jm >= 0 and jp >= 0:
                 slopes[j, k] = _mc_limiter(
                     q[j, i, k] - q[jm, i, k], q[jp, i, k] - q[j, i, k]
                 )
@@ -1698,19 +1702,28 @@ def _azimuthal_fluxes_2d(q, i, gamma, use_plm, slopes, fluxes):
                 slopes[j, k] = 0.0
 
     for j in range(nlon):
-        jm = j - 1 if j > 0 else nlon - 1
-        rho_l = max(q[jm, i, 0] + 0.5 * slopes[jm, 0], SMALL_RHO)
-        vr_l = q[jm, i, 1] + 0.5 * slopes[jm, 1]
-        p_l = max(q[jm, i, 2] + 0.5 * slopes[jm, 2], SMALL_P)
-        vt_l = q[jm, i, 3] + 0.5 * slopes[jm, 3]
+        jm = left[j]
         rho_r = max(q[j, i, 0] - 0.5 * slopes[j, 0], SMALL_RHO)
         vr_r = q[j, i, 1] - 0.5 * slopes[j, 1]
         p_r = max(q[j, i, 2] - 0.5 * slopes[j, 2], SMALL_P)
         vt_r = q[j, i, 3] - 0.5 * slopes[j, 3]
+        if jm >= 0:
+            rho_l = max(q[jm, i, 0] + 0.5 * slopes[jm, 0], SMALL_RHO)
+            vr_l = q[jm, i, 1] + 0.5 * slopes[jm, 1]
+            p_l = max(q[jm, i, 2] + 0.5 * slopes[jm, 2], SMALL_P)
+            vt_l = q[jm, i, 3] + 0.5 * slopes[jm, 3]
+        else:
+            rho_l, vr_l, p_l, vt_l = rho_r, vr_r, p_r, vt_r
         # The tangential velocity is normal to these faces
         fluxes[j, 0], fluxes[j, 3], fluxes[j, 2], fluxes[j, 1] = _riemann_hllc_2d(
             rho_l, vt_l, vr_l, p_l, rho_r, vt_r, vr_r, p_r, gamma
         )
+
+        if right[j] < 0:
+            k = nlon + j
+            fluxes[k, 0], fluxes[k, 3], fluxes[k, 2], fluxes[k, 1] = _riemann_hllc_2d(
+                rho_r, vt_r, vr_r, p_r, rho_r, vt_r, vr_r, p_r, gamma
+            )
 
 
 @njit(cache=NUMBA_CACHE)
@@ -1805,6 +1818,8 @@ def _step_euler_2d(
     dt,
     gamma,
     use_plm,
+    left,
+    right,
     q,
     slopes_r,
     slopes_lon,
@@ -1829,6 +1844,8 @@ def _step_euler_2d(
         Time step and adiabatic index.
     use_plm : bool
         Whether to use PLM reconstruction.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
     q, slopes_r, slopes_lon, flux_r, flux_lon : ndarray
         Work arrays.
 
@@ -1842,10 +1859,11 @@ def _step_euler_2d(
     for j in range(nlon):
         _radial_fluxes_2d(q[j], nr, gamma, use_plm, slopes_r, flux_r[j])
     for i in range(1, nr):
-        _azimuthal_fluxes_2d(q, i, gamma, use_plm, slopes_lon, flux_lon[i])
+        _azimuthal_fluxes_2d(q, i, gamma, use_plm, left, right, slopes_lon, flux_lon[i])
 
     for j in range(nlon):
-        jp = j + 1 if j < nlon - 1 else 0
+        # Face on the right of this longitude
+        jp = right[j] if right[j] >= 0 else nlon + j
         for i in range(1, nr):
             if V[i] <= 0:
                 U_new[j, i, :] = U[j, i, :]
@@ -1970,6 +1988,8 @@ def _run_hydro_2d(
     V,
     min_dx,
     dphi,
+    left,
+    right,
     gamma,
     cfl,
     use_plm,
@@ -2013,6 +2033,8 @@ def _run_hydro_2d(
     min_dx, dphi, gamma, cfl : float
         Smallest radial cell width, cell width in longitude, adiabatic index and CFL
         number.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
     use_plm, rk2 : bool
         PLM reconstruction and RK2 integration switches.
     p_r, p_v, p_active, p_injected : ndarray
@@ -2042,7 +2064,7 @@ def _run_hydro_2d(
     slopes_r = np.empty((nr, 4))
     slopes_lon = np.empty((nlon, 4))
     flux_r = np.empty((nlon, nr + 1, 4))
-    flux_lon = np.zeros((nr, nlon, 4))
+    flux_lon = np.zeros((nr, 2 * nlon, 4))
     bc = np.empty((nlon, 3))
 
     # A single longitude has no neighbours, so no limit from the longitude direction
@@ -2086,6 +2108,8 @@ def _run_hydro_2d(
                     dt,
                     gamma,
                     use_plm,
+                    left,
+                    right,
                     q,
                     slopes_r,
                     slopes_lon,
@@ -2104,6 +2128,8 @@ def _run_hydro_2d(
                     dt,
                     gamma,
                     use_plm,
+                    left,
+                    right,
                     q,
                     slopes_r,
                     slopes_lon,
@@ -2128,6 +2154,8 @@ def _run_hydro_2d(
                     dt,
                     gamma,
                     use_plm,
+                    left,
+                    right,
                     q,
                     slopes_r,
                     slopes_lon,
@@ -2182,17 +2210,23 @@ class CompressibleSolver2D(CompressibleSolver):
     """Solve the Euler equations in radius and longitude with an HLLC flux.
 
     The domain is the equatorial plane of a spherical grid. The flow expands
-    spherically, with no variation or velocity in latitude, and longitude is
-    periodic. The frame is inertial, so there are no Coriolis or centrifugal forces
-    from the frame and the inner boundary has no tangential velocity. Angular
-    momentum is evolved in place of tangential momentum, which conserves it exactly.
+    spherically, with no variation or velocity in latitude. The frame is inertial,
+    so there are no Coriolis or centrifugal forces from the frame and the inner
+    boundary has no tangential velocity. Angular momentum is evolved in place of
+    tangential momentum, which conserves it exactly.
+
+    The longitudes either span 360 degrees, where they are periodic, or cover a
+    limited range. The two sides of a limited range are open boundaries: the plasma
+    beyond a side is taken to match the cell at that side, so flow and waves leave
+    freely and nothing comes in from outside the range.
 
     Parameters
     ----------
     r_grid : ndarray
         Radial cell centres, in m.
     nlon : int
-        Number of equally spaced longitudes spanning 360 degrees.
+        Number of longitudes. Without ``lon`` they are equally spaced around 360
+        degrees.
     gamma : float, optional
         Adiabatic index.
     cfl : float, optional
@@ -2202,6 +2236,12 @@ class CompressibleSolver2D(CompressibleSolver):
         ``'pcm'`` or ``'plm'``.
     time_integration : str, optional
         ``'euler'`` or ``'rk2'``.
+    lon : array_like, optional
+        Longitude of each cell centre, in rad, for a limited range of longitudes.
+        Cells one width apart are neighbours, in whatever order they are given and
+        across 360 degrees.
+    dphi : float, optional
+        Cell width in longitude, in rad. Required with ``lon``.
     """
 
     def __init__(
@@ -2212,6 +2252,8 @@ class CompressibleSolver2D(CompressibleSolver):
         cfl=None,
         reconstruction="plm",
         time_integration="rk2",
+        lon=None,
+        dphi=None,
     ):
         """Initialise a hydrodynamic solver for the (radius, longitude) plane.
 
@@ -2220,13 +2262,18 @@ class CompressibleSolver2D(CompressibleSolver):
         r_grid : ndarray
             Radial cell centres, in m.
         nlon : int
-            Number of equally spaced longitudes spanning 360 degrees.
+            Number of longitudes.
         gamma : float
             Adiabatic index.
         cfl : float, optional
             CFL number; selected from the reconstruction when omitted.
         reconstruction, time_integration : str
             Spatial reconstruction and time-integration methods.
+        lon : array_like, optional
+            Longitude of each cell centre, in rad. Defaults to equally spaced
+            longitudes around 360 degrees.
+        dphi : float, optional
+            Cell width in longitude, in rad. Required with ``lon``.
 
         Returns
         -------
@@ -2242,7 +2289,40 @@ class CompressibleSolver2D(CompressibleSolver):
         if not isinstance(nlon, (int, np.integer)) or nlon < 1:
             raise ValueError("nlon must be a positive integer")
         self.nlon = int(nlon)
-        self.dphi = 2.0 * np.pi / self.nlon
+
+        # Number each cell by its place around the circle, in units of the cell width
+        if lon is None:
+            self.dphi = 2.0 * np.pi / self.nlon
+            places = np.arange(self.nlon)
+            n_circle = self.nlon
+        else:
+            lon = np.asarray(lon, dtype=float)
+            if lon.shape != (self.nlon,) or dphi is None or dphi <= 0:
+                raise ValueError("lon needs nlon longitudes and a positive dphi")
+            self.dphi = float(dphi)
+            offsets = (lon - lon[0]) / self.dphi
+            places = np.rint(offsets).astype(np.int64)
+            if np.any(np.abs(offsets - places) > 1e-6):
+                raise ValueError("lon must be spaced by whole multiples of dphi")
+            # Cells only meet across 360 degrees if a whole number of them fit round it
+            n_circle = int(np.rint(2.0 * np.pi / self.dphi))
+            if abs(n_circle * self.dphi - 2.0 * np.pi) > 1e-6 * self.dphi:
+                n_circle = 0
+        if n_circle:
+            places = places % n_circle
+        index = {int(place): j for j, place in enumerate(places)}
+        if len(index) != self.nlon:
+            raise ValueError("lon must not repeat a longitude")
+
+        # Index of the cell on each side of every longitude, or -1 at an open side
+        self.left = np.empty(self.nlon, dtype=np.int64)
+        self.right = np.empty(self.nlon, dtype=np.int64)
+        for j, place in enumerate(places):
+            before, after = int(place) - 1, int(place) + 1
+            if n_circle:
+                before, after = before % n_circle, after % n_circle
+            self.left[j] = index.get(before, -1)
+            self.right[j] = index.get(after, -1)
 
         # State array [rho, rho*vr, E, rho*r*vt] for each longitude
         self.U = np.zeros((self.nlon, self.nr, 4))
@@ -2392,6 +2472,8 @@ class CompressibleSolver2D(CompressibleSolver):
             self.V,
             self.min_dx,
             self.dphi,
+            self.left,
+            self.right,
             self.gamma,
             self.cfl,
             self.reconstruction == "plm",

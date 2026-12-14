@@ -475,8 +475,9 @@ def test_save_and_load_round_trip(solver, tmp_path):
             1 * u.day,
         ),
         (HYDRO_2D, 1 * u.day),
+        ({**HYDRO_2D, "lon_start": 300 * u.deg, "lon_stop": 60 * u.deg}, 1 * u.day),
     ],
-    ids=["huxt", "huxt-uneven-chunks", "hydro", "mhd", "hydro-2d"],
+    ids=["huxt", "huxt-uneven-chunks", "hydro", "mhd", "hydro-2d", "hydro-2d-wedge"],
 )
 def test_chunked_solve_matches_single_solve(settings, chunk_simtime):
     """Splitting a run into chunks reproduces a single solve() to rounding error."""
@@ -608,11 +609,13 @@ def test_hydro_2d_step_conserves_mass_energy_and_angular_momentum():
         dt,
         solver.gamma,
         True,
+        solver.left,
+        solver.right,
         np.empty((nlon, nr, 4)),
         np.empty((nr, 4)),
         np.empty((nlon, 4)),
         flux_r,
-        np.zeros((nr, nlon, 4)),
+        np.zeros((nr, 2 * nlon, 4)),
     )
 
     # Cell 0 holds the boundary state, so the budget is for the cells beyond it.
@@ -658,15 +661,85 @@ def test_hydro_2d_pulse_spreads_evenly_into_neighbouring_longitudes():
     assert np.abs(pulse["rho"][:, :, 7] / quiet["rho"][:, :, 7] - 1).max() > 0.1
 
 
+def _solve_wedge(lon, shape):
+    """Run the 2D solver for 10-degree cells at the given longitudes, in rad."""
+    r, *inputs = _pulse_inputs(shape)
+    solver = ss.CompressibleSolver2D(
+        r, len(lon), cfl=0.7, lon=lon, dphi=np.deg2rad(10.0)
+    )
+    return solver.solve(*inputs)
+
+
+def test_hydro_2d_open_sides_leave_a_uniform_wind_alone_and_act_alike():
+    """The sides of a limited range of longitudes add no structure of their own."""
+    lon = np.deg2rad(10.0) * (np.arange(9) - 4)  # 40 degrees either side of zero
+    quiet = _solve_wedge(lon, np.zeros(9))
+    assert not quiet["vt"].any()
+    for key in ("v", "rho", "T"):
+        assert np.ptp(quiet[key], axis=2).max() == 0
+
+    # A pulse in the middle spreads towards both sides in the same way
+    shape = np.zeros(9)
+    shape[[3, 4, 5]] = [0.5, 1.0, 0.5]
+    pulse = _solve_wedge(lon, shape)
+    for key in ("v", "rho", "T"):
+        np.testing.assert_allclose(pulse[key][:, :, ::-1], pulse[key], rtol=1e-9)
+    vt = pulse["vt"]
+    assert np.abs(vt[:, :, [0, -1]]).max() > 1e3  # the pulse reaches the sides
+    np.testing.assert_allclose(vt[:, :, ::-1], -vt, atol=1e-9 * np.abs(vt).max())
+
+
+def test_hydro_2d_finds_neighbours_whatever_the_order_of_the_longitudes():
+    """SURF stores a range that crosses 0 degrees in two parts, 0 upwards first."""
+    lon = np.deg2rad(10.0) * (np.arange(9) - 4)
+    shape = np.zeros(9)
+    shape[[2, 3, 4]] = [0.5, 1.0, 0.5]
+    in_order = _solve_wedge(lon, shape)
+
+    stored = np.argsort(lon % (2 * np.pi))
+    reordered = _solve_wedge((lon % (2 * np.pi))[stored], shape[stored])
+    for key in ("v", "rho", "T", "vt"):
+        np.testing.assert_array_equal(reordered[key], in_order[key][:, :, stored])
+
+
+def test_hydro_2d_limited_longitudes_match_all_longitudes_away_from_the_sides():
+    """The open sides only affect the solution close to them."""
+    settings = {**HYDRO_2D, "nlon": 64, "v_boundary": V_BOUNDARY[::2]}
+    full = _model(**settings)
+    full.solve(make_cmes())
+    wedge = _model(lon_start=270 * u.deg, lon_stop=90 * u.deg, **settings)
+    wedge.solve(make_cmes())
+    assert wedge.nlon == 32
+
+    # Longitudes within 45 degrees of Earth, and so at least 45 degrees from a side
+    inner = np.cos(wedge.lon.value) > np.cos(np.deg2rad(45))
+    match = np.array([np.argmin(np.abs(full.lon - lon)) for lon in wedge.lon[inner]])
+    for name, rtol in (("v_grid", 1e-3), ("rho_grid", 5e-3), ("temp_grid", 5e-3)):
+        np.testing.assert_allclose(
+            getattr(wedge, name).value[:, :, inner],
+            getattr(full, name).value[:, :, match],
+            rtol=rtol,
+        )
+    np.testing.assert_allclose(
+        wedge.vt_grid.value[:, :, inner],
+        full.vt_grid.value[:, :, match],
+        atol=1e-3 * np.abs(full.vt_grid.value).max(),
+    )
+    np.testing.assert_allclose(
+        wedge.cmes[0].compute_arrival_at_body("EARTH")["t_transit"].to_value(u.s),
+        full.cmes[0].compute_arrival_at_body("EARTH")["t_transit"].to_value(u.s),
+        rtol=1e-5,
+    )
+
+
 @pytest.mark.parametrize(
     "settings",
     [
         {"frame": "synodic"},
         {"lon_out": 0 * u.deg},
-        {"lon_start": 300 * u.deg, "lon_stop": 60 * u.deg},
         {"latitude": 10 * u.deg},
     ],
-    ids=["synodic-frame", "single-longitude", "wedge", "off-equator"],
+    ids=["synodic-frame", "single-longitude", "off-equator"],
 )
 def test_hydro_2d_rejects_configurations_it_does_not_support(settings):
     with pytest.raises(ValueError, match="hydro-2d"):
