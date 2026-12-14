@@ -2241,6 +2241,140 @@ def _record_tracer_longitudes(t_idx, p_lon, p_active, rec_lon):
             rec_lon[k, t_idx] = p_lon[k]
 
 
+@njit(cache=NUMBA_CACHE)
+def _move_tracers_2d(
+    time,
+    p_step_idx,
+    previous_particle_time,
+    p_r,
+    p_v,
+    p_active,
+    p_injected,
+    p_inj_times,
+    p_rel_times,
+    p_behaviors,
+    p_positive_time,
+    p_start,
+    p_step_times,
+    tracers_2d,
+    lon_grid,
+    p_lon,
+    p_cells,
+    p_homes,
+    U,
+    r,
+    dphi,
+    left,
+    right,
+):
+    """Move the tracers of the plane through the particle steps that have been reached.
+
+    Parameters
+    ----------
+    time : float
+        Current simulation time, in s.
+    p_step_idx : int
+        Index of the next particle step.
+    previous_particle_time : float
+        Time that the tracers have been moved to, in s.
+    p_r, p_v, p_active, p_injected : ndarray
+        Tracer positions, speeds, and active and injected flags, updated in place.
+    p_inj_times, p_rel_times, p_behaviors, p_positive_time : ndarray
+        Tracer injection and release times, behaviours and positive-time flags.
+    p_start : ndarray
+        Index of the first tracer of each longitude, with the total count appended.
+    p_step_times : ndarray
+        Times of the particle steps, in s.
+    tracers_2d : bool
+        Whether the tracers move in longitude as well as radius.
+    lon_grid : ndarray
+        Longitude of each cell centre, in rad.
+    p_lon, p_cells, p_homes : ndarray
+        Tracer longitudes and cell indices, updated in place when ``tracers_2d`` is
+        set, and the index of the longitude at which each tracer is injected.
+    U : ndarray
+        Conserved states, that start with [rho, rho*vr, E, rho*r*vt], with shape
+        (nlon, nr, n).
+    r : ndarray
+        Cell-centre radii.
+    dphi : float
+        Cell width in longitude, in rad.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
+
+    Returns
+    -------
+    tuple
+        The index of the next particle step, and the time that the tracers have been
+        moved to.
+    """
+    nlon = U.shape[0]
+    if (
+        p_r.size
+        and p_step_idx < p_step_times.size
+        and p_step_times[p_step_idx] <= time + 1e-7 * max(1.0, abs(time))
+    ):
+        next_idx = p_step_idx
+        next_time = previous_particle_time
+        if tracers_2d:
+            # Tracers move through the plane with the plasma
+            tolerance = 1e-7 * max(1.0, abs(time))
+            while (
+                next_idx < p_step_times.size
+                and p_step_times[next_idx] <= time + tolerance
+            ):
+                _advance_particles_2d_batch(
+                    p_r,
+                    p_v,
+                    p_lon,
+                    p_cells,
+                    p_homes,
+                    p_active,
+                    p_injected,
+                    p_inj_times,
+                    p_rel_times,
+                    p_behaviors,
+                    p_positive_time,
+                    U,
+                    r,
+                    lon_grid,
+                    dphi,
+                    left,
+                    right,
+                    p_step_times[next_idx],
+                    p_step_times[next_idx] - next_time,
+                )
+                next_time = p_step_times[next_idx]
+                next_idx += 1
+        else:
+            # Tracers stay on their own longitude and move with its radial
+            # velocity
+            for j in range(nlon):
+                start = p_start[j]
+                stop = p_start[j + 1]
+                if stop == start:
+                    continue
+                next_idx, next_time = _catch_up_particles_huxt_batch(
+                    p_r[start:stop],
+                    p_v[start:stop],
+                    p_active[start:stop],
+                    p_injected[start:stop],
+                    p_inj_times[start:stop],
+                    p_rel_times[start:stop],
+                    p_behaviors[start:stop],
+                    p_positive_time[start:stop],
+                    U[j],
+                    r,
+                    p_step_times,
+                    p_step_idx,
+                    previous_particle_time,
+                    time,
+                )
+        p_step_idx = next_idx
+        previous_particle_time = next_time
+    return p_step_idx, previous_particle_time
+
+
 @njit(cache=NUMBA_CACHE, nogil=True)
 def _run_hydro_2d(
     U,
@@ -2456,69 +2590,31 @@ def _run_hydro_2d(
                 U[:, :, :] = U1
             time += dt
 
-            if (
-                p_r.size
-                and p_step_idx < p_step_times.size
-                and p_step_times[p_step_idx] <= time + 1e-7 * max(1.0, abs(time))
-            ):
-                next_idx = p_step_idx
-                next_time = previous_particle_time
-                if tracers_2d:
-                    # Tracers move through the plane with the plasma
-                    tolerance = 1e-7 * max(1.0, abs(time))
-                    while (
-                        next_idx < p_step_times.size
-                        and p_step_times[next_idx] <= time + tolerance
-                    ):
-                        _advance_particles_2d_batch(
-                            p_r,
-                            p_v,
-                            p_lon,
-                            p_cells,
-                            p_homes,
-                            p_active,
-                            p_injected,
-                            p_inj_times,
-                            p_rel_times,
-                            p_behaviors,
-                            p_positive_time,
-                            U,
-                            r,
-                            lon_grid,
-                            dphi,
-                            left,
-                            right,
-                            p_step_times[next_idx],
-                            p_step_times[next_idx] - next_time,
-                        )
-                        next_time = p_step_times[next_idx]
-                        next_idx += 1
-                else:
-                    # Tracers stay on their own longitude and move with its radial
-                    # velocity
-                    for j in range(nlon):
-                        start = p_start[j]
-                        stop = p_start[j + 1]
-                        if stop == start:
-                            continue
-                        next_idx, next_time = _catch_up_particles_huxt_batch(
-                            p_r[start:stop],
-                            p_v[start:stop],
-                            p_active[start:stop],
-                            p_injected[start:stop],
-                            p_inj_times[start:stop],
-                            p_rel_times[start:stop],
-                            p_behaviors[start:stop],
-                            p_positive_time[start:stop],
-                            U[j],
-                            r,
-                            p_step_times,
-                            p_step_idx,
-                            previous_particle_time,
-                            time,
-                        )
-                p_step_idx = next_idx
-                previous_particle_time = next_time
+            p_step_idx, previous_particle_time = _move_tracers_2d(
+                time,
+                p_step_idx,
+                previous_particle_time,
+                p_r,
+                p_v,
+                p_active,
+                p_injected,
+                p_inj_times,
+                p_rel_times,
+                p_behaviors,
+                p_positive_time,
+                p_start,
+                p_step_times,
+                tracers_2d,
+                lon_grid,
+                p_lon,
+                p_cells,
+                p_homes,
+                U,
+                r,
+                dphi,
+                left,
+                right,
+            )
 
         if t_idx >= n_skip:
             _hydro_snapshot_2d(
@@ -2678,6 +2774,96 @@ class CompressibleSolver2D(CompressibleSolver):
         # State array [rho, rho*vr, E, rho*r*vt] for each longitude
         self.U = np.zeros((self.nlon, self.nr, 4))
 
+    def _boundary_rows(self, bc_times, **samples):
+        """Check inner-boundary samples and lay them out with one row per longitude.
+
+        Parameters
+        ----------
+        bc_times : ndarray
+            Sample times of the boundary conditions.
+        **samples : array_like
+            Named boundary samples, each with shape (len(bc_times), nlon).
+
+        Returns
+        -------
+        list of ndarray
+            The samples in the order given, each with shape (nlon, len(bc_times)).
+        """
+        shape = (bc_times.size, self.nlon)
+        rows = []
+        for name, value in samples.items():
+            value = np.asarray(value, dtype=float)
+            if value.shape != shape:
+                raise ValueError(f"{name} must have shape {shape}")
+            rows.append(np.ascontiguousarray(value.T))
+        return rows
+
+    def _pack_plane_tracers(self, tracers):
+        """Pack the tracers of each longitude one after another in flat arrays.
+
+        Parameters
+        ----------
+        tracers : sequence, optional
+            One entry per longitude: None, or the tuple (num_particles,
+            injection_times, release_times, initial_positions).
+
+        Returns
+        -------
+        tuple
+            The flat tracer arrays, the tracer groups of each longitude, the index of
+            the first tracer of each longitude with the total count appended, and the
+            index of the longitude at which each tracer is injected.
+        """
+        packed = []
+        groups = []
+        p_start = np.zeros(self.nlon + 1, dtype=np.int64)
+        for j in range(self.nlon):
+            spec = tracers[j] if tracers is not None else None
+            arrays, lon_groups = _pack_tracers(
+                self.r, self.U[j, :, 1] / self.U[j, :, 0], *(spec or (None,) * 4)
+            )
+            packed.append(arrays)
+            groups.append(lon_groups)
+            p_start[j + 1] = p_start[j] + arrays[0].size
+        particles = tuple(np.concatenate(parts) for parts in zip(*packed, strict=True))
+        p_homes = np.repeat(np.arange(self.nlon), np.diff(p_start))
+        return particles, groups, p_start, p_homes
+
+    def _unpack_plane_tracers(self, groups, p_start, particles, records, rec_lon):
+        """Return the recorded tracers of each longitude in their groups.
+
+        Parameters
+        ----------
+        groups : list
+            The tracer groups of each longitude, from :meth:`_pack_plane_tracers`.
+        p_start : ndarray
+            Index of the first tracer of each longitude, with the total count appended.
+        particles : tuple of ndarray
+            The flat tracer arrays, as left by the run.
+        records : tuple of ndarray
+            Recorded tracer radii, speeds, times and active flags.
+        rec_lon : ndarray, optional
+            Recorded tracer longitudes, for tracers that move in longitude.
+
+        Returns
+        -------
+        list
+            One entry per longitude: None, or ``{'groups': ...}``.
+        """
+        tracer_results = [None] * self.nlon
+        for j, lon_groups in enumerate(groups):
+            if lon_groups:
+                span = slice(p_start[j], p_start[j + 1])
+                _unpack_tracers(
+                    lon_groups,
+                    *(record[span] for record in records),
+                    particles[2][span],
+                    particles[3][span],
+                    rec_lon[span] if rec_lon is not None else None,
+                )
+                tracer_results[j] = {"groups": lon_groups}
+        return tracer_results
+
     def _set_initial_conditions(self, rho, v, T, vt):
         """Initialise the conserved state from primitive fields.
 
@@ -2756,14 +2942,10 @@ class CompressibleSolver2D(CompressibleSolver):
         bc_times = np.ascontiguousarray(bc_times, dtype=float)
         if bc_times.ndim != 1 or np.any(np.diff(bc_times) <= 0):
             raise ValueError("bc_times must be one-dimensional and strictly increasing")
-        shape = (bc_times.size, self.nlon)
-        boundary = [bc_times]
-        for name, value in (("v_bc", v_bc), ("rho_bc", rho_bc), ("T_bc", T_bc)):
-            value = np.asarray(value, dtype=float)
-            if value.shape != shape:
-                raise ValueError(f"{name} must have shape {shape}")
-            # One contiguous row of samples per longitude
-            boundary.append(np.ascontiguousarray(value.T))
+        boundary = [
+            bc_times,
+            *self._boundary_rows(bc_times, v_bc=v_bc, rho_bc=rho_bc, T_bc=T_bc),
+        ]
 
         # Initialize state: use provided fields or power-law scaling
         plane = (self.nr, self.nlon)
@@ -2792,20 +2974,7 @@ class CompressibleSolver2D(CompressibleSolver):
             )
         self.time = t_grid[0]
 
-        # Pack each longitude's tracers one after another in flat arrays
-        packed = []
-        groups = []
-        p_start = np.zeros(self.nlon + 1, dtype=np.int64)
-        for j in range(self.nlon):
-            spec = tracers[j] if tracers is not None else None
-            arrays, lon_groups = _pack_tracers(
-                self.r, self.U[j, :, 1] / self.U[j, :, 0], *(spec or (None,) * 4)
-            )
-            packed.append(arrays)
-            groups.append(lon_groups)
-            p_start[j + 1] = p_start[j] + arrays[0].size
-        particles = tuple(np.concatenate(parts) for parts in zip(*packed, strict=True))
-        p_homes = np.repeat(np.arange(self.nlon), np.diff(p_start))
+        particles, groups, p_start, p_homes = self._pack_plane_tracers(tracers)
         if particle_step_times is None:
             particle_step_times = t_grid
 
@@ -2850,18 +3019,9 @@ class CompressibleSolver2D(CompressibleSolver):
             rec_lon,
         )
 
-        tracer_results = [None] * self.nlon
-        for j, lon_groups in enumerate(groups):
-            if lon_groups:
-                span = slice(p_start[j], p_start[j + 1])
-                _unpack_tracers(
-                    lon_groups,
-                    *(record[span] for record in records),
-                    particles[2][span],
-                    particles[3][span],
-                    rec_lon[span] if tracers_2d else None,
-                )
-                tracer_results[j] = {"groups": lon_groups}
+        tracer_results = self._unpack_plane_tracers(
+            groups, p_start, particles, records, rec_lon if tracers_2d else None
+        )
 
         v_out, rho_out, T_out, vt_out = plasma
         return {
