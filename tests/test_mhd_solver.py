@@ -1,5 +1,7 @@
 """Physical verification of the native solver and its SURF integration."""
 
+import warnings
+
 import numpy as np
 import pytest
 from astropy import units as u
@@ -19,6 +21,7 @@ from surf.surf_mhd import (
     _primitives_mhd_2d,
     _rhs,
     _step_euler_mhd_2d,
+    gold_hoyle_boundary,
     normalize_boundary,
 )
 from surf.surf_solvers import K_B_SI, M_P_SI, CompressibleSolver2D, create_solver
@@ -483,7 +486,9 @@ def test_mhd_2d_step_conserves_mass_energy_and_momentum_and_adds_no_divergence()
     _primitives_mhd_2d(U, *fields, r, r_int, solver.right, gamma, q)
     np.testing.assert_allclose(q[..., 2], p, rtol=1e-9)
 
-    bc = q[:, 0, [0, 1, 2, 5, 6]].copy()
+    bc = np.zeros((nlon, 6))
+    bc[:, :5] = q[:, 0, [0, 1, 2, 5, 6]]
+    rope = np.zeros((2, 2 * nlon))
     U_new = np.empty_like(U)
     br_new, bt_new = solver.br_faces.copy(), solver.bt_faces.copy()
     flux_r = np.zeros((nlon, nr + 1, 7))
@@ -491,7 +496,7 @@ def test_mhd_2d_step_conserves_mass_energy_and_momentum_and_adds_no_divergence()
     dt = 50.0
     sides = (solver.left, solver.right)
     _boundary_field_mhd_2d(
-        bc, solver.br_faces, OMEGA_SUN, r, r_int, solver.dphi, dt, *sides, emf
+        bc, solver.br_faces, rope, OMEGA_SUN, r, r_int, solver.dphi, dt, *sides, emf
     )
     _step_euler_mhd_2d(
         U,
@@ -500,6 +505,7 @@ def test_mhd_2d_step_conserves_mass_energy_and_momentum_and_adds_no_divergence()
         br_new,
         bt_new,
         bc,
+        rope,
         OMEGA_SUN,
         r,
         r_int,
@@ -701,3 +707,165 @@ def test_surf_mhd_2d_needs_the_sidereal_frame_and_a_wind_faster_than_fast_waves(
     model = make_plane_model(mhd_boundary={"br": 1500 * u.nT}, simtime=0.05 * u.day)
     with pytest.warns(UserWarning, match="fast magnetosonic"):
         model.solve([])
+
+
+# ----------------------------------------------------------------------------
+# Gold-Hoyle flux ropes in the CMEs of the 2D MHD solver
+# ----------------------------------------------------------------------------
+
+
+def test_gold_hoyle_boundary_gives_the_rope_inside_the_cone_only():
+    cme = s.ConeCME(
+        t_launch=0 * u.s,
+        width=60 * u.deg,
+        flux_rope_field=800 * u.nT,
+        flux_rope_tilt=90 * u.deg,
+        flux_rope_twist=2.0,
+    )
+    cme.longitude_surf = 0 * u.rad
+    params = np.array([cme.parameter_array(None)])
+    radius = cme.radius.to_value(u.m)
+    # The sphere of the cone is centred on the boundary halfway through its passage
+    middle = (radius + cme.thickness.to_value(u.m) / 2) / (
+        (2 * radius + cme.thickness.to_value(u.m)) / cme.fixed_duration.to_value(u.s)
+    )
+    times = np.array([-1000.0, middle, 2 * middle + 1000.0])
+    lon = np.linspace(-0.6, 0.6, 241)
+    psi, bn = gold_hoyle_boundary(params, times, lon, lon)
+
+    # Nothing before or after the CME, or outside its cone
+    assert not psi[[0, 2]].any() and not bn[[0, 2]].any()
+    outside = np.abs(lon) > np.deg2rad(30)
+    assert not psi[1, outside].any() and not bn[1, outside].any()
+    # The axial field is along north, with its full strength on the axis
+    np.testing.assert_allclose(bn[1, 120], 800e-9)
+    assert np.all(bn[1, ~outside] > 0)
+    # Across the middle of the rope, the poloidal field is Gold-Hoyle. A right-handed
+    # rope with its axis to the north has Br inwards to the east of its axis.
+    lateral = 21.5 * R_SUN * np.tan(lon)
+    br = np.gradient(psi[1], lateral)
+    rho = lateral / radius
+    expected = -800e-9 * 2.0 * rho / (1 + 4.0 * rho**2)
+    inner = np.abs(rho) < 0.95
+    np.testing.assert_allclose(br[inner], expected[inner], rtol=0, atol=2e-2 * 800e-9)
+
+
+def test_mhd_2d_carries_a_flux_rope_out_without_changing_it():
+    """Far from the Sun, in a uniform wind, a weak rope just moves with the plasma."""
+    r = (20000.0 + 0.25 * np.arange(200)) * R_SUN
+    nlon, dphi = 48, 0.25 / 20000
+    lon = dphi * (np.arange(nlon) - 23.5)
+    v, size, twist, b0, centre = 4e5, 4 * R_SUN, 1.5, 1e-11, 2e4
+    times = np.linspace(0, 8e4, 4000)
+
+    def flux(x, y):
+        rho2 = np.minimum((x**2 + y**2) / size**2, 1.0)
+        return (
+            b0 * size / (2 * twist) * (np.log1p(twist**2) - np.log1p(twist**2 * rho2))
+        )
+
+    def axial(x, y):
+        rho2 = (x**2 + y**2) / size**2
+        return np.where(rho2 <= 1, b0 / (1 + twist**2 * rho2), 0.0)
+
+    ahead = v * (centre - times)[:, None]
+    corners = np.concatenate([lon - dphi / 2, lon + dphi / 2])
+    ones = np.ones((times.size, nlon))
+    solver = MHDSolver2D(r, nlon, cfl=0.7, lon=lon, dphi=dphi)
+    result = solver.solve(
+        np.array([0.0, 6e4]),
+        v * ones,
+        5e-21 * ones,
+        1e6 * ones,
+        times,
+        br_bc=0 * ones,
+        bn_bc=axial(ahead, r[0] * lon[None, :]),
+        rope_flux=flux(ahead, r[0] * corners[None, :]),
+    )
+    assert np.abs(solver.divergence()[:, 1:] * size / b0).max() < 1e-10
+
+    # The rope as it was carried in, now further out
+    x = r[:, None] - (solver.r_int[1] + v * (6e4 - centre))
+    y = r[0] * lon[None, :]
+    step = 1e-3 * size
+    expected = {
+        "br": (flux(x, y + step) - flux(x, y - step)) / (2 * step),
+        "bt": -(flux(x + step, y) - flux(x - step, y)) / (2 * step),
+        "bn": axial(x, y),
+    }
+    area = 0.5 * (solver.r_int[1:] ** 2 - solver.r_int[:-1] ** 2)[:, None] * dphi
+    # The errors are at the edge of the rope, where its field stops, and fall as the
+    # square root of the cell size. They are 10-30% here, with 16 cells to the radius.
+    for key, field in expected.items():
+        error = result[key][-1] - field
+        assert np.sqrt(np.sum(error**2) / np.sum(field**2)) < 0.3
+    # The axial flux of the rope, to within how well the grid samples its edge
+    np.testing.assert_allclose(
+        (result["bn"][-1] * area).sum(), (expected["bn"] * area).sum(), rtol=1e-2
+    )
+
+
+@pytest.mark.parametrize(
+    ("tilt", "handedness"), [(0, 1), (0, -1), (90, 1)], ids=["SN", "NS", "north"]
+)
+def test_surf_mhd_2d_flux_rope_rotates_the_field_as_its_tilt_and_handedness_say(
+    tilt, handedness, tmp_path
+):
+    cme = s.ConeCME(
+        t_launch=0.1 * u.day,
+        longitude=0 * u.deg,
+        latitude=0 * u.deg,
+        width=60 * u.deg,
+        v=900 * u.km / u.s,
+        thickness=5 * u.solRad,
+        flux_rope_field=600 * u.nT,
+        flux_rope_tilt=tilt * u.deg,
+        flux_rope_handedness=handedness,
+    )
+    model = make_plane_model(
+        mhd_boundary={"br": 2 * u.nT},
+        lon_start=300 * u.deg,
+        lon_stop=60 * u.deg,
+        track_cmes=False,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        model.solve([cme])
+
+    # The field on the axis of the CME, at about 80 solar radii
+    axis = np.argmin(np.abs(model.lon - model.cmes[0].longitude_surf))
+    ring = np.argmin(np.abs(model.r - 80 * u.solRad))
+    bn = model.bn_grid.to_value(u.nT)[:, ring, axis]
+    bt = model.bt_grid.to_value(u.nT)[:, ring, axis]
+    seen = np.flatnonzero(np.abs(bn) > 0.2 * np.abs(bn).max())
+    first, last = seen[: seen.size // 3], seen[-(seen.size // 3) :]
+    if tilt == 0:
+        # A rope along the equator rotates Bn, from south to north if right-handed
+        assert handedness * bn[first].mean() < 0 < handedness * bn[last].mean()
+    else:
+        # A rope along north has Bn to the north throughout, and rotates Bt
+        assert np.all(bn[seen] > 0)
+        assert bt[first].mean() > 0 > bt[last].mean()
+    assert np.abs(model.vn_grid.value).max() > 0
+    # Once the rope has passed, the field at the boundary is the ambient field again
+    assert np.abs(model.br_grid.value[-1, 1] - model.br_grid.value[0, 1]).max() < 4e-11
+
+    # The flux rope is saved with the CME
+    model._data_dir_ = str(tmp_path)  # keep the test output out of the user data folder
+    _, (loaded,) = s.load_SURF_run(model.save(tag="rope"))
+    assert loaded.flux_rope_field == 600 * u.nT
+    assert loaded.flux_rope_tilt == tilt * u.deg
+    assert loaded.flux_rope_handedness == handedness
+
+
+def test_flux_ropes_need_the_2d_mhd_solver_and_sensible_parameters():
+    cme = s.ConeCME(
+        t_launch=0.01 * u.day, initial_height=30 * u.solRad, flux_rope_field=500 * u.nT
+    )
+    model = make_model(solver="hydro", track_cmes=False, mhd_boundary=None)
+    with pytest.warns(UserWarning, match="flux ropes"):
+        model.solve([cme])
+    with pytest.raises(ValueError, match="handedness"):
+        s.ConeCME(flux_rope_field=500 * u.nT, flux_rope_handedness=0)
+    with pytest.raises(ValueError, match="twist"):
+        s.ConeCME(flux_rope_field=500 * u.nT, flux_rope_twist=-1)

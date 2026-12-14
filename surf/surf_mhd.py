@@ -150,6 +150,91 @@ def boundary_for_longitude(model, i):
     }
 
 
+def gold_hoyle_boundary(cme_params, times, lon_corners, lon_centres):
+    """Return the inner-boundary field of the Gold-Hoyle flux ropes of cone CMEs.
+
+    Each rope fills its cone CME as the CME passes through the inner boundary in the
+    solar equatorial plane: a sphere in the cone, as for the plasma of the CME. Inside
+    it, at normalised distance rho from the centre of the sphere, the field is that of
+    a Gold-Hoyle (uniform twist) flux rope,
+
+        B_axial = B0 / (1 + (tau rho)**2),  B_poloidal = H B0 tau rho / (1 + (tau rho)**2),
+
+    where tau is the twist at the edge of the rope and H its handedness. The axis lies in
+    the plane perpendicular to the radial direction, at the tilt angle from the
+    direction of increasing longitude (T) towards the north (N).
+
+    In the plane, the field can only vary in radius and longitude, so the part of the
+    axial field that lies in the plane, B0 cos(tilt) along T, is left out: its flux
+    would have to return to the Sun through the legs of the rope. The poloidal field in
+    the plane is given by a flux function, which keeps its divergence at zero. Bn holds
+    the rest.
+
+    Parameters
+    ----------
+    cme_params : ndarray
+        Parameters of the CMEs, one row each, as from ConeCME.parameter_array.
+    times : ndarray
+        Model times, in s.
+    lon_corners, lon_centres : ndarray
+        Longitudes of the corners of the cells and of their centres, in rad, in the
+        frame of the model.
+
+    Returns
+    -------
+    psi : ndarray
+        Flux function at the corners, in T m, with shape (len(times), len(lon_corners)).
+    bn : ndarray
+        Bn at the cell centres, in T, with shape (len(times), len(lon_centres)).
+    """
+    psi = np.zeros((len(times), len(lon_corners)))
+    bn = np.zeros((len(times), len(lon_centres)))
+    for cme in np.atleast_2d(cme_params):
+        b0, tilt, handedness, twist = cme[15], cme[16], cme[17], cme[18]
+        if b0 == 0:
+            continue
+        r0 = cme[5] * 1e3
+        radius = cme[6] * 1e3
+        thickness = cme[7] * 1e3
+        # The speed at which the sphere of the cone moves through the boundary
+        if cme[10]:
+            speed = (2 * radius + thickness) / cme[11]
+        else:
+            speed = cme[4] * 1e3
+        height = speed * (times - cme[0])
+        # Distance from the centre of the sphere to the boundary, positive while the front
+        # of the sphere is passing, with the middle that the thickness adds
+        ahead = np.where(
+            height < radius,
+            radius - height,
+            np.where(height <= radius + thickness, 0.0, radius + thickness - height),
+        )
+        passing = (height >= 0) & (height <= 2 * radius + thickness)
+        radial = (ahead / radius)[:, None]
+
+        def place(lon, cme=cme, passing=passing, radial=radial, r0=r0, radius=radius):
+            offset = (lon - cme[1] + np.pi) % (2 * np.pi) - np.pi
+            angle = np.arccos(np.clip(np.cos(cme[2]) * np.cos(offset), -1.0, 1.0))
+            lateral = np.where(
+                angle < 0.5 * np.pi, r0 * np.tan(np.minimum(angle, 1.5)), np.inf
+            )
+            rho2 = radial**2 + (lateral / radius)[None, :] ** 2
+            return rho2, passing[:, None] & (rho2 <= 1.0)
+
+        rho2, inside = place(np.asarray(lon_corners, dtype=float))
+        scale = handedness * np.sin(tilt) * b0 * radius / (2 * twist)
+        psi += np.where(
+            inside,
+            scale * (np.log1p(twist**2) - np.log1p(twist**2 * np.minimum(rho2, 1.0))),
+            0.0,
+        )
+        rho2, inside = place(np.asarray(lon_centres, dtype=float))
+        profile = b0 / (1 + twist**2 * np.minimum(rho2, 1.0))
+        field = profile * (np.sin(tilt) - handedness * np.cos(tilt) * twist * radial)
+        bn += np.where(inside, field, 0.0)
+    return psi, bn
+
+
 # Pointwise MHD kernels. States are tuples (rho, rho*vr, E, Bt, Bn) for conserved
 # variables and (rho, vr, p, Bt, Bn) for primitives.
 
@@ -1153,6 +1238,12 @@ class MHDSolver(CompressibleSolver):
 # Fluxes are ordered [mass, radial momentum, energy, t momentum, n momentum, Bn,
 # in-plane field], where the last is the flux of the field component that lies in the
 # face and in the plane.
+#
+# The inner-boundary state of each longitude, bc, holds [rho, vr, p, Bn, Br, Br of a
+# flux rope], where the last is on the innermost radial face of the domain. A flux rope
+# is given by its flux function psi at the corners of the cells, with Br = dpsi / r dphi
+# and Bt = -dpsi / dr. The array rope holds the electric field along n that carries it
+# in, -dpsi / dt, and its Bt, at each corner.
 
 
 @njit(cache=NUMBA_CACHE)
@@ -1619,19 +1710,23 @@ def _corner_fields_mhd_2d(q, flux_r, flux_lon, left, right, emf):
 
 
 @njit(cache=NUMBA_CACHE)
-def _boundary_field_mhd_2d(bc, br_f, omega, r, r_int, dphi, dt, left, right, emf):
+def _boundary_field_mhd_2d(bc, br_f, rope, omega, r, r_int, dphi, dt, left, right, emf):
     """Set the electric field at the corners of the innermost radial faces of the domain.
 
     The differences between the corners take Br on those faces to its boundary values
-    at the end of the step. Their mean is that of a boundary which rotates with the Sun.
+    at the end of the step. Their mean is that of a boundary which rotates with the Sun,
+    and of the flux ropes that come through it.
 
     Parameters
     ----------
     bc : ndarray
-        Inner-boundary density, radial velocity, pressure, Bn and Br of each
-        longitude at the end of the step, with shape (nlon, 5).
+        Inner-boundary state of each longitude at the end of the step, with shape
+        (nlon, 6).
     br_f : ndarray
         Br on the radial faces at the start of the step.
+    rope : ndarray
+        The electric field of the flux ropes, and their Bt, at each corner, with shape
+        (2, 2 * nlon).
     omega : float
         Rotation rate of the Sun, in rad/s.
     r, r_int : ndarray
@@ -1669,13 +1764,13 @@ def _boundary_field_mhd_2d(bc, br_f, omega, r, r_int, dphi, dt, left, right, emf
         while True:
             emf[f, 1] = value
             edge = bc[j, 4] if left[j] < 0 else 0.5 * (bc[left[j], 4] + bc[j, 4])
-            total += rotation * edge - value
+            total += rotation * edge + rope[0, f] - value
             count += 1
-            value -= step * (scale * bc[j, 4] - br_f[j, 1])
+            value -= step * (scale * bc[j, 4] + bc[j, 5] - br_f[j, 1])
             if right[j] < 0:
                 f = nlon + j
                 emf[f, 1] = value
-                total += rotation * bc[j, 4] - value
+                total += rotation * bc[j, 4] + rope[0, f] - value
                 count += 1
                 break
             j = right[j]
@@ -1692,15 +1787,15 @@ def _boundary_field_mhd_2d(bc, br_f, omega, r, r_int, dphi, dt, left, right, emf
         # The flux through the inner boundary cannot change all the way round the Sun
         excess = 0.0
         for j in range(nlon):
-            excess += scale * bc[j, 4] - br_f[j, 1]
+            excess += scale * bc[j, 4] + bc[j, 5] - br_f[j, 1]
         excess /= nlon
         j = 0
         value = 0.0
         total = 0.0
         for _ in range(nlon):
             emf[j, 1] = value
-            total += rotation * 0.5 * (bc[left[j], 4] + bc[j, 4]) - value
-            value -= step * (scale * bc[j, 4] - br_f[j, 1] - excess)
+            total += rotation * 0.5 * (bc[left[j], 4] + bc[j, 4]) + rope[0, j] - value
+            value -= step * (scale * bc[j, 4] + bc[j, 5] - br_f[j, 1] - excess)
             j = right[j]
         shift = total / nlon
         for j in range(nlon):
@@ -1745,7 +1840,9 @@ def _get_dt_mhd_2d(q, min_dx, inv_arc, gamma, cfl):
 
 
 @njit(cache=NUMBA_CACHE)
-def _boundary_state_mhd_2d(t, bc_times, bc_v, bc_rho, bc_T, bc_bn, bc_br, bc):
+def _boundary_state_mhd_2d(
+    t, bc_times, bc_v, bc_rho, bc_T, bc_bn, bc_br, bc_psi, r_int, dphi, right, bc, psi
+):
     """Interpolate the inner-boundary state of every longitude to a time.
 
     Parameters
@@ -1756,9 +1853,20 @@ def _boundary_state_mhd_2d(t, bc_times, bc_v, bc_rho, bc_T, bc_bn, bc_br, bc):
         Sample times of the boundary conditions.
     bc_v, bc_rho, bc_T, bc_bn, bc_br : ndarray
         Inner-boundary samples in SI units, with shape (nlon, len(bc_times)).
+    bc_psi : ndarray
+        Flux function of the flux ropes at the corners, in T m, with shape
+        (2 * nlon, len(bc_times)).
+    r_int : ndarray
+        Interface radii.
+    dphi : float
+        Cell width in longitude, in rad.
+    right : ndarray
+        Index of the cell on the right of every longitude, or -1 at an open side.
     bc : ndarray
-        Inner-boundary density, radial velocity, pressure, Bn and Br of each
-        longitude, with shape (nlon, 5), filled in place.
+        Inner-boundary density, radial velocity, pressure, Bn, Br, and Br of the flux
+        ropes of each longitude, with shape (nlon, 6), filled in place.
+    psi : ndarray
+        Flux function at the corners, with shape (2 * nlon), filled in place.
 
     Returns
     -------
@@ -1781,10 +1889,16 @@ def _boundary_state_mhd_2d(t, bc_times, bc_v, bc_rho, bc_T, bc_bn, bc_br, bc):
         bc[j, 2] = rho * K_B_SI * T / M_P_SI
         bc[j, 3] = bc_bn[j, lower] + weight * (bc_bn[j, upper] - bc_bn[j, lower])
         bc[j, 4] = bc_br[j, lower] + weight * (bc_br[j, upper] - bc_br[j, lower])
+    nlon = bc.shape[0]
+    for f in range(2 * nlon):
+        psi[f] = bc_psi[f, lower] + weight * (bc_psi[f, upper] - bc_psi[f, lower])
+    for j in range(nlon):
+        jp = right[j] if right[j] >= 0 else nlon + j
+        bc[j, 5] = (psi[jp] - psi[j]) / (r_int[1] * dphi)
 
 
 @njit(cache=NUMBA_CACHE)
-def _set_boundary_mhd_2d(U, br_f, bt_f, bc, omega, r, r_int, left, right, gamma):
+def _set_boundary_mhd_2d(U, br_f, bt_f, bc, rope, omega, r, r_int, left, right, gamma):
     """Set the inner-boundary cells, which rotate with the Sun.
 
     In the inertial frame of the solver, the flow in the cells is radial and the field
@@ -1798,8 +1912,9 @@ def _set_boundary_mhd_2d(U, br_f, bt_f, bc, omega, r, r_int, left, right, gamma)
         Br on the radial faces and Bt on the longitude faces. Those of the boundary
         cells that lie on the inner boundary are updated in place.
     bc : ndarray
-        Inner-boundary density, radial velocity, pressure, Bn and Br of each
-        longitude.
+        Inner-boundary state of each longitude.
+    rope : ndarray
+        The electric field of the flux ropes, and their Bt, at each corner.
     omega : float
         Rotation rate of the Sun, in rad/s.
     r, r_int : ndarray
@@ -1817,14 +1932,15 @@ def _set_boundary_mhd_2d(U, br_f, bt_f, bc, omega, r, r_int, left, right, gamma)
     spiral = -omega * r[0]
     for j in range(nlon):
         br_f[j, 0] = bc[j, 4] * (r[0] / r_int[0]) ** 2
+        br_f[j, 0] += bc[j, 5] * (r_int[1] / r_int[0]) ** 2
         bt = spiral * bc[j, 4] / bc[j, 1]
         if left[j] >= 0:
             jm = left[j]
-            bt_f[j, 0] = 0.5 * (bt + spiral * bc[jm, 4] / bc[jm, 1])
+            bt_f[j, 0] = 0.5 * (bt + spiral * bc[jm, 4] / bc[jm, 1]) + rope[1, j]
         else:
-            bt_f[j, 0] = bt
+            bt_f[j, 0] = bt + rope[1, j]
         if right[j] < 0:
-            bt_f[nlon + j, 0] = bt
+            bt_f[nlon + j, 0] = bt + rope[1, nlon + j]
     for j in range(nlon):
         jp = right[j] if right[j] >= 0 else nlon + j
         rho = bc[j, 0]
@@ -1853,6 +1969,7 @@ def _step_euler_mhd_2d(
     br_new,
     bt_new,
     bc,
+    rope,
     omega,
     r,
     r_int,
@@ -1882,8 +1999,9 @@ def _step_euler_mhd_2d(
     U_new, br_new, bt_new : ndarray
         The same after the step, filled in place.
     bc : ndarray
-        Inner-boundary density, radial velocity, pressure, Bn and Br of each
-        longitude.
+        Inner-boundary state of each longitude.
+    rope : ndarray
+        The electric field of the flux ropes, and their Bt, at each corner.
     omega : float
         Rotation rate of the Sun, in rad/s.
     r, r_int, A, V : ndarray
@@ -2005,7 +2123,9 @@ def _step_euler_mhd_2d(
                 bt_f[f, i] + dt * (hi * emf[f, i + 1] - lo * emf[f, i]) / area
             )
 
-    _set_boundary_mhd_2d(U_new, br_new, bt_new, bc, omega, r, r_int, left, right, gamma)
+    _set_boundary_mhd_2d(
+        U_new, br_new, bt_new, bc, rope, omega, r, r_int, left, right, gamma
+    )
 
 
 @njit(cache=NUMBA_CACHE)
@@ -2053,6 +2173,7 @@ def _run_mhd_2d(
     bc_T,
     bc_bn,
     bc_br,
+    bc_psi,
     omega,
     gravity,
     r,
@@ -2105,6 +2226,9 @@ def _run_mhd_2d(
     bc_times, bc_v, bc_rho, bc_T, bc_bn, bc_br : ndarray
         Inner-boundary sample times, and samples in SI units with shape
         (nlon, len(bc_times)).
+    bc_psi : ndarray
+        Flux function of the flux ropes at the corners, in T m, with shape
+        (2 * nlon, len(bc_times)).
     omega : float
         Rotation rate of the Sun, in rad/s.
     gravity : bool
@@ -2162,7 +2286,25 @@ def _run_mhd_2d(
     flux_r = np.zeros((nlon, nr + 1, 7))
     flux_lon = np.zeros((nr, 2 * nlon, 7))
     emf = np.zeros((2 * nlon, nr + 1))
-    bc = np.empty((nlon, 5))
+    bc = np.empty((nlon, 6))
+    rope = np.zeros((2, 2 * nlon))
+    psi = np.empty(2 * nlon)
+    psi_old = np.empty(2 * nlon)
+    _boundary_state_mhd_2d(
+        time,
+        bc_times,
+        bc_v,
+        bc_rho,
+        bc_T,
+        bc_bn,
+        bc_br,
+        bc_psi,
+        r_int,
+        dphi,
+        right,
+        bc,
+        psi_old,
+    )
 
     # A single longitude has no neighbours, so no limit from the longitude direction
     inv_arc = np.zeros(nr)
@@ -2196,10 +2338,31 @@ def _run_mhd_2d(
             # Inner boundary at the end of the step. The electric field that takes
             # Br there is the same for each stage of the step.
             _boundary_state_mhd_2d(
-                time + dt, bc_times, bc_v, bc_rho, bc_T, bc_bn, bc_br, bc
+                time + dt,
+                bc_times,
+                bc_v,
+                bc_rho,
+                bc_T,
+                bc_bn,
+                bc_br,
+                bc_psi,
+                r_int,
+                dphi,
+                right,
+                bc,
+                psi,
             )
+            # The flux ropes are carried in by the flow through the boundary, so their
+            # Bt there follows from how fast their flux function changes
+            for f in range(2 * nlon):
+                inside = f if f < nlon else f - nlon
+                beside = left[f] if f < nlon and left[f] >= 0 else inside
+                change = (psi[f] - psi_old[f]) / dt
+                rope[0, f] = -change
+                rope[1, f] = 2.0 * change / (bc[inside, 1] + bc[beside, 1])
+                psi_old[f] = psi[f]
             _boundary_field_mhd_2d(
-                bc, br_f, omega, r, r_int, dphi, dt, left, right, emf
+                bc, br_f, rope, omega, r, r_int, dphi, dt, left, right, emf
             )
 
             _step_euler_mhd_2d(
@@ -2210,6 +2373,7 @@ def _run_mhd_2d(
                 br_1,
                 bt_1,
                 bc,
+                rope,
                 omega,
                 r,
                 r_int,
@@ -2240,6 +2404,7 @@ def _run_mhd_2d(
                     br_2,
                     bt_2,
                     bc,
+                    rope,
                     omega,
                     r,
                     r_int,
@@ -2269,7 +2434,7 @@ def _run_mhd_2d(
                     for i in range(nr):
                         bt_f[f, i] = 0.5 * (bt_f[f, i] + bt_2[f, i])
                 _set_boundary_mhd_2d(
-                    U, br_f, bt_f, bc, omega, r, r_int, left, right, gamma
+                    U, br_f, bt_f, bc, rope, omega, r, r_int, left, right, gamma
                 )
             else:
                 U[:, :, :] = U1
@@ -2323,8 +2488,8 @@ class MHDSolver2D(CompressibleSolver2D):
     Br and Bt are held on the faces of the cells, and are advanced from the electric
     field at their corners, so the divergence of the field stays at zero to rounding
     error. Br at the inner boundary follows the values given for it, and the field
-    lines there rotate with the Sun, which winds them into the Parker spiral. The cone
-    CMEs of SURF change the plasma at the inner boundary, but not its field.
+    lines there rotate with the Sun, which winds them into the Parker spiral. Flux ropes,
+    given by their flux function, are carried in through the inner boundary by the flow.
 
     The choices are for speed: the HLL flux needs no wave decomposition, constrained
     transport needs no extra equation to clean the divergence, and the supersonic
@@ -2444,6 +2609,7 @@ class MHDSolver2D(CompressibleSolver2D):
         bc_times,
         br_bc=None,
         bn_bc=None,
+        rope_flux=None,
         tracers=None,
         particle_step_times=None,
         n_skip=0,
@@ -2466,6 +2632,13 @@ class MHDSolver2D(CompressibleSolver2D):
         br_bc, bn_bc : array_like, optional
             Inner-boundary Br and Bn, in T, with the same shape. They default to zero.
             Around 360 degrees, the mean of Br stays at its first value.
+        rope_flux : array_like, optional
+            Flux function of flux ropes that come through the inner boundary, in T m,
+            with shape (len(bc_times), 2 * nlon). Column j is its value at the corner on
+            the left of longitude j, and column nlon + j that on the right, which is
+            only used at an open side. The ropes add Br = dpsi / r dphi and
+            Bt = -dpsi / dr to the field, with psi carried radially at the boundary
+            speed. Their Bn is part of ``bn_bc``.
         tracers : sequence, optional
             One entry per longitude: None, or the tuple (num_particles,
             injection_times, release_times, initial_positions) of dictionaries that
@@ -2499,7 +2672,14 @@ class MHDSolver2D(CompressibleSolver2D):
             bn_bc=no_field if bn_bc is None else bn_bc,
             br_bc=no_field if br_bc is None else br_bc,
         )
-        if not all(np.all(np.isfinite(samples)) for samples in boundary):
+        if rope_flux is None:
+            rope_flux = np.zeros((bc_times.size, 2 * self.nlon))
+        rope_flux = np.asarray(rope_flux, dtype=float)
+        if rope_flux.shape != (bc_times.size, 2 * self.nlon):
+            raise ValueError(
+                f"rope_flux must have shape {(bc_times.size, 2 * self.nlon)}"
+            )
+        if not all(np.all(np.isfinite(samples)) for samples in (*boundary, rope_flux)):
             raise ValueError("The inner-boundary samples must be finite")
 
         # Initialize state with power-law scaling of each longitude's boundary state
@@ -2546,6 +2726,7 @@ class MHDSolver2D(CompressibleSolver2D):
             n_skip,
             bc_times,
             *boundary,
+            np.ascontiguousarray(rope_flux.T),
             self.omega,
             self.gravity,
             self.r,

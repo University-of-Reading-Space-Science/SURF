@@ -372,6 +372,10 @@ class ConeCME:
         cme_temperature=1e6 * u.K,
         profile_type="square",
         label=None,
+        flux_rope_field=0.0 * u.nT,
+        flux_rope_tilt=0.0 * u.deg,
+        flux_rope_handedness=1,
+        flux_rope_twist=1.5,
     ):
         """
         Set up a Cone CME with specified parameters.
@@ -393,6 +397,16 @@ class ConeCME:
             profile_type: Type of temporal profile for CME perturbation. Options:
                          'square' (default): Step function from ambient to CME values
                          'sinusoidal': Smooth sinusoidal pulse from ambient to CME values and back
+            label: Optional string label for the CME.
+            flux_rope_field: Axial field at the axis of a Gold-Hoyle flux rope that fills the
+                             CME, at the inner boundary. Zero (default) for no flux rope. Only
+                             the 'mhd-2d' solver uses the flux rope.
+            flux_rope_tilt: Angle of the axis of the flux rope from the direction of
+                            increasing longitude, towards the north. 90 degrees puts the
+                            axis along north, 0 along the solar equator.
+            flux_rope_handedness: +1 for a right-handed flux rope, -1 for a left-handed one.
+            flux_rope_twist: Twist of the flux rope, as the ratio of its poloidal to its
+                             axial field at its edge.
         Returns:
             None
         """
@@ -421,6 +435,17 @@ class ConeCME:
                 f"profile_type must be 'square' or 'sinusoidal', not '{profile_type}'"
             )
         self.profile_type = profile_type
+
+        self.flux_rope_field = flux_rope_field.to(u.nT)
+        self.flux_rope_tilt = flux_rope_tilt.to(u.deg)
+        if flux_rope_handedness not in (1, -1):
+            raise ValueError("flux_rope_handedness must be 1 or -1")
+        self.flux_rope_handedness = int(flux_rope_handedness)
+        if not (np.isfinite(flux_rope_twist) and flux_rope_twist > 0):
+            raise ValueError("flux_rope_twist must be positive")
+        self.flux_rope_twist = float(flux_rope_twist)
+        if not np.isfinite(self.flux_rope_field.value):
+            raise ValueError("flux_rope_field must be finite")
 
         if isinstance(label, str) | (label is None):
             self.label = label
@@ -470,6 +495,10 @@ class ConeCME:
             cme_density.to(rho_unit).value,
             cme_temperature.to(u.K).value,
             profile_flag,
+            self.flux_rope_field.to_value(u.T),
+            self.flux_rope_tilt.to_value(u.rad),
+            self.flux_rope_handedness,
+            self.flux_rope_twist,
         ]
         return cme_parameters
 
@@ -943,7 +972,8 @@ class SURF:
                                three components of the velocity and magnetic field. The
                                divergence of the field is kept at zero. The field rotates
                                with the Sun at the inner boundary, which winds it into the
-                               Parker spiral. CMEs do not change the field at the boundary.
+                               Parker spiral. CMEs can carry a Gold-Hoyle flux rope (see
+                               ConeCME).
                                Adds vn_grid to the outputs of 'hydro-2d' and 'mhd', and has
                                the same requirements as 'hydro-2d'.
             spinup: If True (default), run a spin-up period before t = 0 so the solar wind fills
@@ -1458,6 +1488,15 @@ class SURF:
 
         if len(cmes) == 0:
             return cmes, None
+
+        if self.solver != "mhd-2d" and any(
+            cme.flux_rope_field.value != 0 for cme in cmes
+        ):
+            warnings.warn(
+                f"The '{self.solver}' solver ignores the flux ropes of CMEs. Only the "
+                "'mhd-2d' solver uses them.",
+                stacklevel=3,
+            )
 
         for cme in cmes:
             # sanity check the CME initial height is the same as the model inner boundary
@@ -2312,6 +2351,23 @@ class SURF:
         options["omega"] = 2 * np.pi / self.rotation_period.to_value(u.s)
         options["gravity"] = self.mhd_gravity
 
+        # The flux ropes of the CMEs
+        options["rope_flux"] = None
+        if self.cmes and any(cme.flux_rope_field.value != 0 for cme in self.cmes):
+            from surf.surf_mhd import gold_hoyle_boundary
+
+            lon = np.atleast_1d(self.lon.to_value(u.rad))
+            half = 0.5 * self.dlon.to_value(u.rad)
+            params = np.array([cme.parameter_array(self) for cme in self.cmes])
+            psi, bn = gold_hoyle_boundary(
+                params,
+                self.model_time.to_value(u.s),
+                np.concatenate([lon - half, lon + half]),
+                lon,
+            )
+            options["rope_flux"] = psi
+            options["bn"] = options["bn"] + bn
+
         # The inner boundary sets every variable, which needs the wind to outrun the fast
         # wave there
         constants = surf_constants()
@@ -2323,9 +2379,24 @@ class SURF:
             * self.input_temp_ts.to_value(u.K)
             / constants["proton_mass"]
         )
-        radial2 = options["br"] ** 2 / (MU0 * rho)
+        radial = options["br"]
+        if options["rope_flux"] is not None:
+            # The radial field of the flux ropes, between the corners of each cell. A
+            # cell at the edge of a CME can hold some of its field but none of its
+            # plasma, so only the cells inside the CMEs are checked for it.
+            psi = options["rope_flux"]
+            rope = (psi[:, self.nlon :] - psi[:, : self.nlon]) / (
+                self.r[0].to_value(u.m) * self.dlon.to_value(u.rad)
+            )
+            radial = radial + np.where(self.input_iscme_ts > 0, rope, 0.0)
+        radial2 = radial**2 / (MU0 * rho)
         spiral = options["omega"] * self.r[0].to_value(u.m) / v
-        total2 = sound2 + radial2 * (1 + spiral**2) + options["bn"] ** 2 / (MU0 * rho)
+        normal = np.where(
+            (self.input_iscme_ts > 0) | (options["rope_flux"] is None),
+            options["bn"],
+            self._rotating_series(self.mhd_boundary["bn"]),
+        )
+        total2 = sound2 + radial2 * (1 + spiral**2) + normal**2 / (MU0 * rho)
         fast2 = 0.5 * (total2 + np.sqrt(total2**2 - 4 * sound2 * radial2))
         if np.any(v**2 < fast2):
             warnings.warn(
@@ -4857,8 +4928,10 @@ def solve_plane_compressible(
         longitude and moves with the radial speed there.
     mhd_options : dict, optional
         For the MHD solver: the inner boundary time series 'br' and 'bn' in tesla, shape
-        (nt, nlon), the rotation rate of the Sun 'omega' in rad/s, and the 'gravity'
-        switch. The MHD solver cannot restart from initial fields.
+        (nt, nlon), the rotation rate of the Sun 'omega' in rad/s, the 'gravity'
+        switch, and optionally the flux function of flux ropes at the corners of the
+        cells, 'rope_flux', in T m, shape (nt, 2 * nlon). The MHD solver cannot restart
+        from initial fields.
     extra_output : dict, optional
         For the MHD solver, filled with the magnetic field components 'br', 'bt' and 'bn'
         in tesla and the northward speed 'vn' in km/s, each of shape (nt_out, nr, nlon)
@@ -4934,7 +5007,11 @@ def solve_plane_compressible(
             gravity=mhd_options["gravity"],
             **settings,
         )
-        extra_inputs = {"br_bc": mhd_options["br"], "bn_bc": mhd_options["bn"]}
+        extra_inputs = {
+            "br_bc": mhd_options["br"],
+            "bn_bc": mhd_options["bn"],
+            "rope_flux": mhd_options.get("rope_flux"),
+        }
     results = solver.solve(
         t_grid=t_grid,
         v_bc=v_bc_kms * KM_TO_M,
@@ -5824,6 +5901,16 @@ def load_SURF_run(filepath):
                 cme_kwargs["profile_type"] = cme_data["profile_type"][()].decode(
                     "utf-8"
                 )
+            for key in ("flux_rope_field", "flux_rope_tilt"):
+                if key in cme_data:
+                    cme_kwargs[key] = cme_data[key][()] * unit(
+                        cme_data[key].attrs["unit"]
+                    )
+            if "flux_rope_handedness" in cme_data:
+                cme_kwargs["flux_rope_handedness"] = int(
+                    cme_data["flux_rope_handedness"][()]
+                )
+                cme_kwargs["flux_rope_twist"] = float(cme_data["flux_rope_twist"][()])
             cme = ConeCME(**cme_kwargs)
 
             cme.frame = cme_data["frame"][()].decode("utf-8")
