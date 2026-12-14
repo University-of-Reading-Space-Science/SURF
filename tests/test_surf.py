@@ -6,7 +6,7 @@ Two kinds of test live here:
   reproduce, such as the analytic HUXt steady state, mass conservation in the
   hydro solver, and agreement between serial, parallel and saved/loaded runs.
 * Regression tests rerun a set of reference simulations covering the HUXt,
-  hydro solvers and compare them with
+  hydro and MHD solvers and compare them with
   ``reference_data/surf_regression.npz``. They flag any change in SURF's
   numerical output, intended or not.
 
@@ -49,6 +49,7 @@ _LONS = np.linspace(0, 2 * np.pi, NLON, endpoint=False)
 V_BOUNDARY = (430 + 110 * np.sin(_LONS) + 40 * np.cos(3 * _LONS)) * (u.km / u.s)
 B_BOUNDARY = np.sign(np.cos(_LONS + 0.4))
 STREAK_CARR = np.deg2rad([30.0, 150.0, 270.0]) * u.rad
+MHD_BOUNDARY = {"br": 10 * u.nT, "bt": -20 * u.nT, "bn": 5 * u.nT}
 
 
 @pytest.fixture(autouse=True)
@@ -186,6 +187,12 @@ def case_hydro_chunked_1d():
     return model
 
 
+def case_mhd_1d():
+    model = _model(solver="mhd", lon_out=0 * u.deg, mhd_boundary=MHD_BOUNDARY)
+    model.solve(make_cmes())
+    return model
+
+
 CASES = {
     "huxt_2d": case_huxt_2d,
     "huxt_sidereal_wedge": case_huxt_sidereal_wedge,
@@ -196,6 +203,7 @@ CASES = {
     "hydro_pcm_1d": case_hydro_pcm_1d,
     "hydro_pui_1d": case_hydro_pui_1d,
     "hydro_chunked_1d": case_hydro_chunked_1d,
+    "mhd_1d": case_mhd_1d,
 }
 
 
@@ -231,6 +239,9 @@ def summarise(model):
     if model.compressible:
         out["rho_kgm3"] = grid(model.rho_grid, u.kg / u.m**3)
         out["temp_K"] = grid(model.temp_grid, u.K)
+    if model.mhd:
+        for key in ("br", "bt", "bn"):
+            out[key + "_T"] = grid(getattr(model, key + "_grid"), u.T)
     if model.track_b:
         out["b_polarity"] = grid(model.b_grid)
         out["hcs_r_km"] = particles(model.hcs_particles_r)
@@ -442,12 +453,20 @@ def test_save_and_load_round_trip(solver, tmp_path):
             },
             1 * u.day,
         ),
+        (
+            {
+                "solver": "mhd",
+                "lon_out": 0 * u.deg,
+                "mhd_boundary": MHD_BOUNDARY,
+            },
+            1 * u.day,
+        ),
     ],
-    ids=["huxt", "huxt-uneven-chunks", "hydro"],
+    ids=["huxt", "huxt-uneven-chunks", "hydro", "mhd"],
 )
 def test_chunked_solve_matches_single_solve(settings, chunk_simtime):
     """Splitting a run into chunks reproduces a single solve() to rounding error."""
-    streaks = {"streak_carr": STREAK_CARR}
+    streaks = {} if settings.get("solver") == "mhd" else {"streak_carr": STREAK_CARR}
     single = _model(**settings)
     single.solve(make_cmes(), **streaks)
     chunked = _model(**settings)
@@ -461,6 +480,8 @@ def test_chunked_solve_matches_single_solve(settings, chunk_simtime):
     fields = ["v_grid", "cme_particles_r", "cme_particles_v"]
     if single.compressible:
         fields += ["rho_grid", "temp_grid"]
+    if single.mhd:
+        fields += ["br_grid", "bt_grid", "bn_grid"]
     if single.track_b:
         fields += ["b_grid", "hcs_particles_r"]
     if single.track_streak:
@@ -556,6 +577,7 @@ def test_solve_clears_all_restart_state():
         "_hcs_r_init",
         "_hcs_count_init",
         "_streak_r_init",
+        "_mhd_init",
     ):
         assert getattr(model, attr) is None, attr
 
