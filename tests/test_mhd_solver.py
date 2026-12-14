@@ -9,15 +9,19 @@ from surf.surf_mhd import (
     GM_SUN,
     MU0,
     MHDSolver,
+    MHDSolver2D,
+    _boundary_field_mhd_2d,
     _conserved,
     _fast_speed,
     _flux,
     _hll_flux,
     _primitive,
+    _primitives_mhd_2d,
     _rhs,
+    _step_euler_mhd_2d,
     normalize_boundary,
 )
-from surf.surf_solvers import K_B_SI, M_P_SI, create_solver
+from surf.surf_solvers import K_B_SI, M_P_SI, CompressibleSolver2D, create_solver
 
 
 @pytest.fixture(autouse=True)
@@ -326,3 +330,374 @@ def test_observer_outputs_physical_magnetic_components(monkeypatch):
         expected = getattr(model, key + "_grid")[:, radial_index, 0].to_value(unit)
         np.testing.assert_allclose(observed[key], expected)
         np.testing.assert_allclose(generic[key], expected)
+
+
+# ----------------------------------------------------------------------------
+# Verification of the 2D (radius, longitude) MHD solver
+# ----------------------------------------------------------------------------
+
+R_SUN = 6.957e8
+OMEGA_SUN = 2 * np.pi / (25.38 * 86400)
+
+
+def solve_plane(solver, br, bn=0.0, v=4e5, rho=1e-18, T=2e6, days=4.5):
+    """Run the 2D solver with a steady wind and a field that rotates with the Sun.
+
+    ``br`` gives the boundary Br as a function of Carrington longitude.
+    """
+    bc_times = np.linspace(0.0, (days + 0.5) * 86400, 600)
+    t_out = np.linspace(0.0, days * 86400, 4)
+    ones = np.ones((bc_times.size, solver.nlon))
+    br_bc = br(solver.lon[None, :] - solver.omega * bc_times[:, None]) * ones
+    return solver.solve(
+        t_out, v * ones, rho * ones, T * ones, bc_times, br_bc=br_bc, bn_bc=bn * ones
+    )
+
+
+def test_mhd_2d_winds_the_field_of_a_uniform_wind_into_the_parker_spiral():
+    r = np.arange(21.5, 120.1, 1.5) * R_SUN
+    solver = MHDSolver2D(r, 8, cfl=0.7, omega=OMEGA_SUN)
+    result = solve_plane(solver, lambda lon: 3e-7 + 0 * lon)
+    v, vt, br, bt = (result[key][-1] for key in ("v", "vt", "br", "bt"))
+
+    # Every longitude is the same, and the run has reached a steady state
+    for key in ("v", "rho", "T", "vt", "br", "bt"):
+        assert np.ptp(result[key][-1], axis=1).max() == 0
+    np.testing.assert_allclose(result["bt"][-2], bt, rtol=1e-5)
+
+    # The radial flux is that of the boundary, and the field has no divergence
+    np.testing.assert_allclose(br * r[:, None] ** 2, 3e-7 * r[0] ** 2, rtol=1e-12)
+    assert np.abs(solver.divergence()[:, 1:] * r[1:] / 3e-7).max() < 1e-12
+
+    # In the frame that rotates with the Sun, the field lies along the flow
+    np.testing.assert_allclose(
+        bt[1:], (vt[1:] - OMEGA_SUN * r[1:, None]) * br[1:] / v[1:], rtol=3e-3
+    )
+    # The field has pulled the wind a little way round with the Sun
+    assert 0 < vt[1:].min() and vt.max() < 3e3
+    assert not result["vn"].any() and not result["bn"].any()
+
+
+def test_mhd_2d_limited_longitudes_match_all_longitudes_for_a_uniform_wind():
+    r = np.arange(21.5, 80.1, 1.5) * R_SUN
+    ring = MHDSolver2D(r, 16, cfl=0.7, omega=OMEGA_SUN)
+    wedge = MHDSolver2D(
+        r, 5, cfl=0.7, omega=OMEGA_SUN, lon=ring.lon[[14, 15, 0, 1, 2]], dphi=ring.dphi
+    )
+    full = solve_plane(ring, lambda lon: 3e-7 + 0 * lon, bn=2e-8, days=2)
+    part = solve_plane(wedge, lambda lon: 3e-7 + 0 * lon, bn=2e-8, days=2)
+    for key in ("v", "rho", "T", "vt", "vn", "br", "bt", "bn"):
+        np.testing.assert_allclose(
+            part[key],
+            full[key][:, :, :5],
+            rtol=1e-9,
+            atol=1e-9 * np.abs(full[key]).max(),
+        )
+    assert np.abs(wedge.divergence()[:, 1:] * r[1:] / 3e-7).max() < 1e-12
+
+
+def test_mhd_2d_solution_rotates_with_its_boundary():
+    """Longitude is periodic, so shifting the boundary shifts the whole solution."""
+    r = np.arange(21.5, 80.1, 1.5) * R_SUN
+
+    def sectors(shift):
+        solver = MHDSolver2D(r, 12, cfl=0.7, omega=OMEGA_SUN)
+        return solver, solve_plane(
+            solver,
+            lambda lon: 3e-7 * np.tanh(np.sin(lon - shift * solver.dphi) / 0.3),
+            bn=1e-8,
+            days=2,
+        )
+
+    solver, original = sectors(0)
+    _, shifted = sectors(5)
+    # The electric field at a corner takes its gradients from the upwind side, which
+    # rounding error can choose where there is no flow. The solutions then differ by
+    # the truncation error of the scheme.
+    for key in ("v", "rho", "T", "vt", "vn", "br", "bt", "bn"):
+        np.testing.assert_allclose(
+            shifted[key],
+            np.roll(original[key], 5, axis=2),
+            rtol=0,
+            atol=2e-3 * np.abs(original[key]).max(),
+        )
+
+    # The two sectors of the field stay apart, with no divergence and no net flux
+    br = original["br"][-1]
+    assert np.abs(solver.divergence()[:, 1:] * r[1:] / 3e-7).max() < 1e-11
+    assert np.abs(br.mean(axis=1)).max() < 1e-6 * np.abs(br).max()
+    np.testing.assert_allclose(
+        np.abs(br).max(axis=1) * r**2, 3e-7 * r[0] ** 2, rtol=0.05
+    )
+    # The field at the inner boundary is that given for the end of the run
+    np.testing.assert_allclose(
+        solver.br_faces[:, 1] * (solver.r_int[1] / r[0]) ** 2,
+        3e-7 * np.tanh(np.sin(solver.lon - OMEGA_SUN * 2 * 86400) / 0.3),
+        atol=3e-11,
+    )
+
+
+def test_mhd_2d_step_conserves_mass_energy_and_momentum_and_adds_no_divergence():
+    rng = np.random.default_rng(3)
+    r = np.arange(30.0, 70.1, 1.5) * R_SUN
+    nlon, nr = 12, r.size
+    solver = MHDSolver2D(r, nlon, omega=OMEGA_SUN)
+    gamma, r_int = solver.gamma, solver.r_int
+    lon = solver.lon[:, None]
+
+    def noisy(scale):
+        return scale * rng.standard_normal((nlon, nr))
+
+    rho = 5e-19 * (r[0] / r) ** 2 * (1 + 0.3 * np.sin(lon) + noisy(0.05))
+    vr = 4e5 * (1 + 0.2 * np.cos(2 * lon)) + noisy(1e4)
+    vt = 3e4 * np.sin(3 * lon) + noisy(3e3)
+    vn = noisy(2e4)
+    bn = noisy(5e-8)
+    p = rho * K_B_SI * 1e6 / M_P_SI * (1 + noisy(0.1))
+    # A field with no divergence: the curl of a potential at the corners of the cells,
+    # and a field that falls as r**-2
+    potential = 2e-7 * r[0] ** 2 * np.sin(2 * lon + 3 * np.log(r_int / r[0]))
+    area = 0.5 * (r_int[1:] ** 2 - r_int[:-1] ** 2)
+    solver.br_faces[:] = (
+        -(np.roll(potential, -1, axis=0) - potential) / (r_int**2 * solver.dphi)
+        + 1.5e-7 * (r[0] / r_int) ** 2
+    )
+    solver.bt_faces[:nlon] = (potential[:, 1:] - potential[:, :-1]) / area
+    assert np.abs(solver.divergence() * r / 2e-7).max() < 1e-12
+
+    U = solver.U
+    U[..., 0] = rho
+    U[..., 1] = rho * vr
+    U[..., 3] = rho * r * vt
+    U[..., 4] = rho * r * vn
+    U[..., 5] = bn
+    q = np.empty((nlon, nr, 8))
+    fields = (solver.br_faces, solver.bt_faces)
+    _primitives_mhd_2d(U, *fields, r, r_int, solver.right, gamma, q)
+    kinetic = 0.5 * rho * (vr**2 + vt**2 + vn**2)
+    U[..., 2] = (
+        p / (gamma - 1)
+        + kinetic
+        + (q[..., 6] ** 2 + q[..., 7] ** 2 + bn**2) / (2 * MU0)
+    )
+    _primitives_mhd_2d(U, *fields, r, r_int, solver.right, gamma, q)
+    np.testing.assert_allclose(q[..., 2], p, rtol=1e-9)
+
+    bc = q[:, 0, [0, 1, 2, 5, 6]].copy()
+    U_new = np.empty_like(U)
+    br_new, bt_new = solver.br_faces.copy(), solver.bt_faces.copy()
+    flux_r = np.zeros((nlon, nr + 1, 7))
+    emf = np.zeros((2 * nlon, nr + 1))
+    dt = 50.0
+    sides = (solver.left, solver.right)
+    _boundary_field_mhd_2d(
+        bc, solver.br_faces, OMEGA_SUN, r, r_int, solver.dphi, dt, *sides, emf
+    )
+    _step_euler_mhd_2d(
+        U,
+        *fields,
+        U_new,
+        br_new,
+        bt_new,
+        bc,
+        OMEGA_SUN,
+        r,
+        r_int,
+        solver.A,
+        solver.V,
+        solver.dphi,
+        dt,
+        gamma,
+        True,
+        False,
+        *sides,
+        q,
+        np.empty((nr, 8)),
+        np.empty((nlon, 8)),
+        flux_r,
+        np.zeros((nr, 2 * nlon, 7)),
+        emf,
+    )
+
+    # Cell 0 holds the boundary state, so the budget is for the cells beyond it. The
+    # momenta in t and n cross a radial face with the lever arm of that face.
+    for k, arm in ((0, 1.0), (2, 1.0), (3, r_int), (4, r_int)):
+        through = solver.A * arm * flux_r[:, :, k]
+        gained = ((U_new[:, 1:, k] - U[:, 1:, k]) * solver.V[1:]).sum() / dt
+        np.testing.assert_allclose(
+            gained,
+            (through[:, 1] - through[:, nr]).sum(),
+            rtol=0,
+            atol=1e-11 * nlon * np.abs(through).max(),
+        )
+    solver.br_faces[:] = br_new
+    solver.bt_faces[:] = bt_new
+    assert np.abs(solver.divergence()[:, 1:] * r[1:] / 2e-7).max() < 1e-12
+
+
+def test_mhd_2d_pulse_of_bn_splits_into_two_alfven_waves():
+    """The waves travel along the radial field at the Alfven speed, through the wind."""
+    # Far from the Sun, the grid is close to planar and the wind to uniform
+    r = (20000.0 + 0.25 * np.arange(400)) * R_SUN
+    rho, v, alfven = 5e-21, 4e5, 1e5
+    br = alfven * np.sqrt(MU0 * rho)
+    bc_times = np.linspace(0, 1.2e5, 6000)
+    ones = np.ones((bc_times.size, 1))
+    pulse = 0.02 * br * np.exp(-(((bc_times - 1.5e4) / 2.5e3) ** 2))[:, None]
+    solver = MHDSolver2D(r, 1, cfl=0.7)
+    result = solver.solve(
+        np.array([0.0, 1e5]),
+        v * ones,
+        rho * ones,
+        1e5 * ones,
+        bc_times,
+        br_bc=br * ones,
+        bn_bc=pulse,
+    )
+
+    # In a wave that moves along the field, the velocity is opposite to the field
+    b = result["bn"][-1][:, 0] / np.sqrt(MU0 * result["rho"][-1][:, 0])
+    vn = result["vn"][-1][:, 0]
+    forward, backward = 0.5 * (b - vn), 0.5 * (b + vn)
+    travelled = (r - r[0]) / R_SUN
+    for wave, speed in ((forward, v + alfven), (backward, v - alfven)):
+        centre = (travelled * wave).sum() / wave.sum()
+        np.testing.assert_allclose(centre, speed * 8.5e4 / R_SUN, rtol=3e-3)
+    np.testing.assert_allclose(forward.sum() / backward.sum(), 5 / 3, rtol=1e-2)
+    np.testing.assert_allclose(
+        vn[np.argmax(forward)] / b[np.argmax(forward)], -1, rtol=1e-2
+    )
+    np.testing.assert_allclose(
+        vn[np.argmax(backward)] / b[np.argmax(backward)], 1, rtol=1e-2
+    )
+
+
+def test_mhd_2d_without_a_field_is_close_to_the_hydro_solver():
+    """The two differ only in their fluxes: HLL here, and HLLC in the hydro solver."""
+    r = np.arange(30.0, 150.1, 1.5) * R_SUN
+    bc_times = np.linspace(0.0, 3 * 86400.0, 200)
+    t_out = np.linspace(0.5 * 86400.0, 2.5 * 86400.0, 5)
+    shape = np.zeros(12)
+    shape[[4, 5, 6]] = [0.5, 1.0, 0.5]
+    pulse = np.exp(-(((bc_times - 86400.0) / 2e4) ** 2))[:, None] * shape
+    boundary = (4e5 * (1 + 1.5 * pulse), 5e-19 * (1 + 3 * pulse), 1e6 * (1 + 2 * pulse))
+    mhd = MHDSolver2D(r, 12, cfl=0.7, omega=OMEGA_SUN).solve(t_out, *boundary, bc_times)
+    hydro = CompressibleSolver2D(r, 12, cfl=0.7).solve(t_out, *boundary, bc_times)
+
+    for key in ("br", "bt", "bn", "vn"):
+        assert not mhd[key].any()
+    for key, limit in (("v", 0.02), ("rho", 0.08)):
+        assert np.sqrt(np.mean((mhd[key] / hydro[key] - 1) ** 2)) < limit
+    assert np.abs(mhd["vt"]).max() > 2e4
+
+
+def make_plane_model(**kwargs):
+    """Return a small SURF model for the 2D MHD solver, with two sectors of field."""
+    lon = (np.arange(32) + 0.5) * 2 * np.pi / 32
+    options = {
+        "v_boundary": (430 + 110 * np.sin(lon) + 40 * np.cos(3 * lon)) * u.km / u.s,
+        "nlon": 32,
+        "cr_num": 2080,
+        "cr_lon_init": 180 * u.deg,
+        "r_max": 110 * u.solRad,
+        "simtime": 1.5 * u.day,
+        "dt_scale": 8,
+        "solver": "mhd-2d",
+        "frame": "sidereal",
+        "mhd_boundary": {"br": 250 * np.sign(np.cos(lon + 0.4)) * u.nT, "bn": 5 * u.nT},
+    }
+    options.update(kwargs)
+    return s.SURF(**options)
+
+
+def test_surf_mhd_2d_solves_a_cme_and_saves_its_fields(tmp_path):
+    model = make_plane_model(mhd_gravity=True)
+    cme = s.ConeCME(
+        t_launch=0.2 * u.day,
+        longitude=0 * u.deg,
+        latitude=0 * u.deg,
+        width=60 * u.deg,
+        v=1000 * u.km / u.s,
+        thickness=5 * u.solRad,
+    )
+    model.solve([cme])
+
+    grids = ("v", "rho", "temp", "vt", "vn", "br", "bt", "bn")
+    for key in grids:
+        grid = getattr(model, key + "_grid")
+        assert grid.shape == (model.nt_out, model.nr, model.nlon)
+        assert np.all(np.isfinite(grid.value))
+    assert model.br_grid.unit == u.T and model.vn_grid.unit == u.km / u.s
+    assert model.v_grid.max() > 900 * u.km / u.s
+    assert np.all(model.rho_grid.value > 0) and np.all(model.temp_grid.value > 0)
+
+    # The field next to the inner boundary is that of the map, as it rotates
+    expected = model._rotating_series(model.mhd_boundary["br"])
+    inner = model.br_grid.to_value(u.T)[:, 1, :] * (model.r[1] / model.r[0]).value ** 2
+    for row, time in zip(inner, model.time_out, strict=True):
+        boundary = expected[np.argmin(np.abs(model.model_time - time))]
+        assert np.mean(np.abs(row - boundary)) < 0.05 * 250e-9
+    # Both sectors reach the outer boundary, with the spiral angle of the wind there
+    outer = model.br_grid.value[-1, -1]
+    assert outer.min() < 0 < outer.max()
+    winding = (model.bt_grid.value / model.br_grid.value)[-1, -1]
+    assert -1.0 < np.median(winding) < -0.3
+    # The CME is tracked through the field
+    assert np.isfinite(model.cme_particles_r.value).any()
+
+    model._data_dir_ = str(tmp_path)  # keep the test output out of the user data folder
+    loaded, _ = s.load_SURF_run(model.save(tag="plane"))
+    assert loaded.solver == "mhd-2d" and loaded.mhd_gravity
+    for key in grids:
+        np.testing.assert_array_equal(
+            getattr(loaded, key + "_grid").value, getattr(model, key + "_grid").value
+        )
+
+    # Runs cannot yet be restarted, or split into chunks
+    with pytest.raises(ValueError, match="mhd-2d"):
+        model.set_initial_state(model.get_final_state())
+    with pytest.raises(ValueError, match="mhd-2d"):
+        s.solve_chunked(model, [], chunk_simtime=1 * u.day, verbose=False)
+
+
+def test_surf_mhd_2d_limited_longitudes_and_moving_tracers():
+    settings = {"lon_start": 300 * u.deg, "lon_stop": 60 * u.deg, "tracers_2d": True}
+    model = make_plane_model(**settings)
+    cme = s.ConeCME(
+        t_launch=0.2 * u.day,
+        longitude=0 * u.deg,
+        latitude=0 * u.deg,
+        width=40 * u.deg,
+        v=900 * u.km / u.s,
+        thickness=5 * u.solRad,
+    )
+    model.solve([cme])
+    assert model.nlon < 32
+    for key in ("v", "rho", "temp", "vt", "br", "bt", "bn"):
+        assert np.all(np.isfinite(getattr(model, key + "_grid").value))
+    np.testing.assert_array_equal(
+        np.isnan(model.cme_particles_lon.value), np.isnan(model.cme_particles_r.value)
+    )
+    assert np.isfinite(model.cme_particles_lon.value).any()
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        {"br": 250 * u.nT, "bt": -20 * u.nT},
+        {"br": 250 * u.nT, "time": [0, 1000] * u.s, "bn": [1, 2] * u.nT},
+        {"br": np.full(8, 250.0) * u.nT},
+    ],
+    ids=["bt", "time-series", "wrong-size"],
+)
+def test_surf_mhd_2d_rejects_boundaries_it_does_not_support(boundary):
+    with pytest.raises(ValueError, match="mhd_boundary"):
+        make_plane_model(mhd_boundary=boundary)
+
+
+def test_surf_mhd_2d_needs_the_sidereal_frame_and_a_wind_faster_than_fast_waves():
+    with pytest.raises(ValueError, match="mhd-2d"):
+        make_plane_model(frame="synodic")
+    model = make_plane_model(mhd_boundary={"br": 1500 * u.nT}, simtime=0.05 * u.day)
+    with pytest.warns(UserWarning, match="fast magnetosonic"):
+        model.solve([])

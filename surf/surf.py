@@ -939,6 +939,13 @@ class SURF:
                                  stored in vn_grid. Needs frame='sidereal'.
                      'mhd': Ideal MHD with HLL+PLM+RK2 and physical vector fields
                      'mhd-pcm': Ideal MHD with HLL+PCM+Euler
+                     'mhd-2d': Ideal MHD with HLL+PLM+RK2 in radius and longitude, with all
+                               three components of the velocity and magnetic field. The
+                               divergence of the field is kept at zero. The field rotates
+                               with the Sun at the inner boundary, which winds it into the
+                               Parker spiral. CMEs do not change the field at the boundary.
+                               Adds vn_grid to the outputs of 'hydro-2d' and 'mhd', and has
+                               the same requirements as 'hydro-2d'.
             spinup: If True (default), run a spin-up period before t = 0 so the solar wind fills
                     the domain. Set False to start at t = 0 with no spin-up, which is only
                     meaningful with an initial state from set_initial_state(); otherwise the
@@ -960,6 +967,9 @@ class SURF:
                           components accept scalars or Carrington maps of length nlon.
                           With a 'time' key (seconds), arrays are time series of shape
                           (nt,) or (nt, number of solved longitudes). See docs/mhd.md.
+                          For 'mhd-2d', br and bn are scalars or Carrington maps of length
+                          nlon, and there is no bt or time: bt follows from the rotation of
+                          the Sun.
             mhd_gravity: Include solar gravity in MHD momentum and energy (default False).
             tracers_2d: If True, the CME, HCS and streakline tracers of the 'hydro-2d' solver
                         move through the plane with the plasma, and their longitudes are
@@ -991,7 +1001,7 @@ class SURF:
         self.solver_3d = solver.endswith("-3d")
 
         # Auto-determine compressible mode based on solver choice
-        self.mhd = solver in ("mhd", "mhd-pcm")
+        self.mhd = solver in ("mhd", "mhd-pcm", "mhd-2d")
         compressible = self.mhd or solver in (
             "hydro",
             "hydro-pui",
@@ -1005,7 +1015,7 @@ class SURF:
         self.mhd_gravity = bool(mhd_gravity)
         self.tracers_2d = bool(tracers_2d)
         if self.tracers_2d and not self.solver_2d:
-            raise ValueError("tracers_2d requires the 'hydro-2d' solver")
+            raise ValueError("tracers_2d requires the 'hydro-2d' or 'mhd-2d' solver")
 
         # Store parallel computation flag
         self.parallel = parallel
@@ -1252,7 +1262,7 @@ class SURF:
             from surf.surf_mhd import normalize_boundary
 
             self.mhd_boundary = normalize_boundary(
-                mhd_boundary, self.nlon_full, self.nlon
+                mhd_boundary, self.nlon_full, self.nlon, planar=self.solver_2d
             )
             self._allocate_mhd_grids()
 
@@ -1264,7 +1274,7 @@ class SURF:
             if self.solver_2d or self.solver_3d:
                 # Speed towards increasing longitude
                 self.vt_grid = self._zeros_grid(self.kms)
-            if self.solver_3d:
+            if self.solver_3d or (self.mhd and self.solver_2d):
                 # Speed towards the north
                 self.vn_grid = self._zeros_grid(self.kms)
             # Note: Grids are initialized to zero here and will be populated during solve()
@@ -2255,6 +2265,78 @@ class SURF:
         if self.track_streak:
             self.streak_particles_lon = streak_lon * u.rad
 
+    def _rotating_series(self, values):
+        """
+        Return the time series, at each model longitude, of a boundary condition that rotates
+        with the Sun. The series are those that ts_from_vlong gives for the solar wind speed.
+        Args:
+            values: A single value, or the values at equally spaced Carrington longitudes.
+        Returns:
+            Array of the boundary values at each model time and longitude.
+        """
+        values = np.asarray(values, dtype=float)
+        nt = self.model_time.size
+        if values.ndim == 0:
+            return np.full((nt, self.nlon), float(values))
+
+        lons = (np.arange(values.size) + 0.5) * (2 * np.pi / values.size) * u.rad
+        values = self._rotate_boundary(values, lons)
+        # Radians of rotation in a time step, in the simulation and in the spin up period
+        rotation = 2 * np.pi / self.rotation_period.to_value(u.s)
+        dlondt = rotation * self.dt.to_value(u.s)
+        simlon = rotation * self.simtime.to_value(u.s)
+        bufferlon = rotation * self.buffertime.to_value(u.s)
+        series = np.empty((nt, self.nlon))
+        for i, lon_out in enumerate(np.atleast_1d(self.lon.to_value(u.rad))):
+            lonint = np.linspace(
+                lon_out - simlon - dlondt, lon_out + bufferlon, nt, endpoint=False
+            )
+            # convert from cr longitude to timesolve
+            series[:, i] = np.flipud(
+                np.interp(zerototwopi(lonint), lons.value, values, period=2 * np.pi)
+            )
+        return series
+
+    def _plane_mhd_options(self):
+        """
+        Build the magnetic inner boundary and the settings of the 2D MHD solver.
+        Returns:
+            Dictionary of the Br and Bn time series at each model longitude (in tesla), the
+            rotation rate of the Sun (in rad/s) and the gravity switch.
+        """
+        from surf.surf_mhd import MU0
+
+        options = {
+            key: self._rotating_series(self.mhd_boundary[key]) for key in ("br", "bn")
+        }
+        options["omega"] = 2 * np.pi / self.rotation_period.to_value(u.s)
+        options["gravity"] = self.mhd_gravity
+
+        # The inner boundary sets every variable, which needs the wind to outrun the fast
+        # wave there
+        constants = surf_constants()
+        rho = self.input_rho_ts.to_value(rho_unit)
+        v = self.input_v_ts.to_value(u.m / u.s)
+        sound2 = (
+            self.gamma
+            * constants["boltzmann_constant"]
+            * self.input_temp_ts.to_value(u.K)
+            / constants["proton_mass"]
+        )
+        radial2 = options["br"] ** 2 / (MU0 * rho)
+        spiral = options["omega"] * self.r[0].to_value(u.m) / v
+        total2 = sound2 + radial2 * (1 + spiral**2) + options["bn"] ** 2 / (MU0 * rho)
+        fast2 = 0.5 * (total2 + np.sqrt(total2**2 - 4 * sound2 * radial2))
+        if np.any(v**2 < fast2):
+            warnings.warn(
+                "The solar wind at the inner boundary is slower than the fast magnetosonic "
+                f"speed there (up to {np.sqrt(fast2.max()) / 1e3:.0f} km/s). The "
+                f"'{self.solver}' solver assumes that it is faster. Reduce the magnetic "
+                "field or move the inner boundary outwards.",
+                stacklevel=3,
+            )
+        return options
+
     def _process_plane_compressible(self, n_cme, n_hcs_max, streak_times):
         """
         Process every longitude together using the 2D compressible solver.
@@ -2291,6 +2373,7 @@ class SURF:
                 initial[key] = np.stack([profiles[i] for i in range(self.nlon)], axis=1)
         if getattr(self, "_vt_init", None) is not None:
             initial["vt_init_kms"] = self._vt_init
+        extra_output = {}
 
         v, rho, temp, vt, particle_data = solve_plane_compressible(
             v_bc_kms=self.input_v_ts.value,
@@ -2305,10 +2388,15 @@ class SURF:
             dlon=self.dlon.to_value(u.rad),
             tracers=[lon_tracers[:4] for lon_tracers in tracers],
             tracers_2d=self.tracers_2d,
+            mhd_options=self._plane_mhd_options() if self.mhd else None,
+            extra_output=extra_output,
             **initial,
         )
         if self.tracers_2d:
             self._store_tracer_longitudes(particle_data, n_cme, n_hcs_max, streak_times)
+        for key, values in extra_output.items():
+            unit = u.T if key.startswith("b") else self.kms
+            setattr(self, key + "_grid", values << unit)
         self.v_grid = v << self.kms
         self.rho_grid = rho << rho_unit
         self.temp_grid = temp << u.K
@@ -2427,6 +2515,10 @@ class SURF:
         """
         v = state["v"]
         expected_shape = (self.nr, self.nlon)
+        if self.mhd and self.solver_2d:
+            raise ValueError(
+                f"The '{self.solver}' solver cannot yet start from a saved state"
+            )
         if self.mhd:
             fields = state.get("mhd", {})
             if set(fields) != {"br", "bt", "bn"}:
@@ -3339,6 +3431,7 @@ def surf_constants():
         "hydro-3d",
         "mhd",
         "mhd-pcm",
+        "mhd-2d",
     )
 
     boltzmann_constant = 1.380649e-23  # J/K
@@ -3435,6 +3528,8 @@ def solve_chunked(
     """
     if model.tracers_2d:
         raise ValueError("Chunked runs do not yet support tracers_2d")
+    if model.mhd and model.solver_2d:
+        raise ValueError(f"Chunked runs do not yet support the '{model.solver}' solver")
 
     chunk_simtime = chunk_simtime.to(u.s)
     total_simtime = model.simtime.to(u.s)
@@ -3830,6 +3925,7 @@ def _compressible_method_from_solver(solver_name):
     method_map = {
         "mhd": "mhd-plm-rk2",
         "mhd-pcm": "mhd-pcm-euler",
+        "mhd-2d": "mhd-plm-rk2",
         "hydro": "hllc-plm-rk2",
         "hydro-pui": "hllc-plm-rk2",
         "hydro-pcm": "hllc-pcm",
@@ -4713,13 +4809,15 @@ def solve_plane_compressible(
     T_init_K=None,
     vt_init_kms=None,
     tracers_2d=False,
+    mhd_options=None,
+    extra_output=None,
 ):
     """
     Solve the solar wind in the equatorial plane with the 2D compressible solver.
 
     This is the counterpart of solve_radial_compressible for the CompressibleSolver2D
-    class, which advances every longitude together and allows flow between them. It
-    handles the unit conversions and the spin-up.
+    class, and for the MHDSolver2D class, which advance every longitude together and
+    allow flow between them. It handles the unit conversions and the spin-up.
 
     Parameters
     ----------
@@ -4738,7 +4836,8 @@ def solve_plane_compressible(
     gamma : float, optional
         Adiabatic index (default: 1.5)
     riemann : str, optional
-        Method string of the form 'hllc-{pcm|plm}[-{euler|rk2}]' (default: 'hllc-plm-rk2')
+        Method string of the form 'hllc-{pcm|plm}[-{euler|rk2}]' (default: 'hllc-plm-rk2'),
+        or with 'mhd' in place of 'hllc' for the MHD solver
     lon : array, optional
         Longitudes of the solved cells in radians, shape (nlon,). Needed for a limited
         range of longitudes, whose two sides are open boundaries. By default the
@@ -4756,6 +4855,13 @@ def solve_plane_compressible(
         If True, the tracers move through the plane with the plasma and their groups
         include their longitudes, 'lon', in radians. By default each tracer stays on its
         longitude and moves with the radial speed there.
+    mhd_options : dict, optional
+        For the MHD solver: the inner boundary time series 'br' and 'bn' in tesla, shape
+        (nt, nlon), the rotation rate of the Sun 'omega' in rad/s, and the 'gravity'
+        switch. The MHD solver cannot restart from initial fields.
+    extra_output : dict, optional
+        For the MHD solver, filled with the magnetic field components 'br', 'bt' and 'bn'
+        in tesla and the northward speed 'vn' in km/s, each of shape (nt_out, nr, nlon)
 
     Returns
     -------
@@ -4800,16 +4906,35 @@ def solve_plane_compressible(
     )
 
     parts = riemann.lower().split("-")
-    solver = CompressibleSolver2D(
-        r_grid * KM_TO_M,
-        nlon,
-        gamma=gamma,
-        cfl=0.7 if "plm" in riemann else 0.8,
-        reconstruction=parts[1] if len(parts) > 1 else "plm",
-        time_integration=parts[2] if len(parts) > 2 else "euler",
-        lon=lon,
-        dphi=dlon,
-    )
+    settings = {
+        "gamma": gamma,
+        "cfl": 0.7 if "plm" in riemann else 0.8,
+        "reconstruction": parts[1] if len(parts) > 1 else "plm",
+        "time_integration": parts[2] if len(parts) > 2 else "euler",
+        "lon": lon,
+        "dphi": dlon,
+    }
+    if mhd_options is None:
+        solver = CompressibleSolver2D(r_grid * KM_TO_M, nlon, **settings)
+        extra_inputs = {
+            "v_init": v_init_kms * KM_TO_M if v_init_kms is not None else None,
+            "rho_init": rho_init_kgm3,
+            "T_init": T_init_K,
+            "vt_init": vt_init_kms * KM_TO_M if vt_init_kms is not None else None,
+        }
+    else:
+        from surf.surf_mhd import MHDSolver2D
+
+        if v_init_kms is not None:
+            raise ValueError("The 2D MHD solver cannot yet start from initial fields")
+        solver = MHDSolver2D(
+            r_grid * KM_TO_M,
+            nlon,
+            omega=mhd_options["omega"],
+            gravity=mhd_options["gravity"],
+            **settings,
+        )
+        extra_inputs = {"br_bc": mhd_options["br"], "bn_bc": mhd_options["bn"]}
     results = solver.solve(
         t_grid=t_grid,
         v_bc=v_bc_kms * KM_TO_M,
@@ -4818,13 +4943,15 @@ def solve_plane_compressible(
         bc_times=model_time,
         tracers=tracers_si,
         particle_step_times=model_time,
-        v_init=v_init_kms * KM_TO_M if v_init_kms is not None else None,
-        rho_init=rho_init_kgm3,
-        T_init=T_init_K,
-        vt_init=vt_init_kms * KM_TO_M if vt_init_kms is not None else None,
         n_skip=n_spinup,
         tracers_2d=tracers_2d,
+        **extra_inputs,
     )
+    if mhd_options is not None and extra_output is not None:
+        for key in ("br", "bt", "bn"):
+            extra_output[key] = results[key]
+        extra_output["vn"] = results["vn"]
+        extra_output["vn"] /= KM_TO_M
 
     # Convert to SURF units in place, as these arrays are large
     v_out_kms = results["v"]
@@ -5568,7 +5695,7 @@ def load_SURF_run(filepath):
             "dr": dr,
             "v_max": v_max,
         }
-        if solver in ("mhd", "mhd-pcm"):
+        if solver in ("mhd", "mhd-pcm", "mhd-2d"):
             constructor_kwargs["mhd_boundary"] = {
                 key: dataset[()] for key, dataset in data["mhd_boundary"].items()
             }

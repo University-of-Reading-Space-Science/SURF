@@ -4177,6 +4177,7 @@ SURF names:
   hydro-pcm  HLLC + PCM + Euler     mhd-pcm  HLL + PCM + Euler
   hydro-2d   HLLC + PLM + RK2, with the longitudes solved together
   hydro-3d   HLLC + PLM + RK2, with the longitudes and latitudes solved together
+  mhd-2d     HLL + PLM + RK2 and constrained transport, with the longitudes solved together
   hydro and hydro-pcm also accept the -pui suffix.
     
 create_solver() methods:
