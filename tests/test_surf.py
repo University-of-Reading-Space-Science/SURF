@@ -732,6 +732,104 @@ def test_hydro_2d_limited_longitudes_match_all_longitudes_away_from_the_sides():
     )
 
 
+def _solve_plane_tracers(shape, tracers_2d):
+    """Run the 2D solver with a tracer on each longitude, injected at the pulse's peak."""
+    r, t_out, v_bc, rho_bc, T_bc, bc_times = _pulse_inputs(shape)
+    group = ({"cme_0_leading": 1}, {"cme_0_leading": [86400.0]}, None, None)
+    result = ss.CompressibleSolver2D(r, len(shape), cfl=0.7).solve(
+        t_out,
+        v_bc,
+        rho_bc,
+        T_bc,
+        bc_times,
+        tracers=[group] * len(shape),
+        particle_step_times=bc_times,
+        tracers_2d=tracers_2d,
+    )
+    tracks = [lon["groups"]["cme_0_leading"] for lon in result["particles"]]
+    return result, tracks
+
+
+def test_hydro_2d_tracers_can_move_in_longitude_with_the_plasma():
+    """Tracers moving through the plane are pushed away from a pulse, evenly."""
+    shape = np.zeros(12)
+    shape[[4, 5, 6]] = [0.5, 1.0, 0.5]
+    fixed_run, fixed = _solve_plane_tracers(shape, tracers_2d=False)
+    moving_run, moving = _solve_plane_tracers(shape, tracers_2d=True)
+
+    # Tracers do not change the plasma, and by default they keep to their longitude
+    for key in ("v", "rho", "T", "vt"):
+        np.testing.assert_array_equal(moving_run[key], fixed_run[key])
+    assert all("lon" not in track for track in fixed)
+
+    home = np.deg2rad(30.0) * (np.arange(12) + 0.5)
+    drift = np.array([track["lon"][0, -1] for track in moving]) - home
+    assert abs(drift[5]) < 1e-9  # the middle of the pulse
+    assert drift[6] > np.deg2rad(1.0)
+    assert drift[7] > np.deg2rad(0.5)
+    mirror = (10 - np.arange(12)) % 12  # reflection about longitude 5
+    np.testing.assert_allclose(drift[mirror], -drift, atol=1e-9)
+
+
+def test_hydro_2d_moving_tracers_match_fixed_ones_in_a_uniform_wind():
+    """With no tangential flow, tracers stay on their longitude in either mode."""
+    _, fixed = _solve_plane_tracers(np.ones(6), tracers_2d=False)
+    _, moving = _solve_plane_tracers(np.ones(6), tracers_2d=True)
+    home = np.deg2rad(60.0) * (np.arange(6) + 0.5)
+    for j in range(6):
+        np.testing.assert_allclose(moving[j]["r"], fixed[j]["r"], rtol=1e-12)
+        np.testing.assert_allclose(moving[j]["lon"], home[j], rtol=0, atol=1e-12)
+
+
+def test_tracers_2d_widen_the_cme_and_are_saved(tmp_path):
+    """In a SURF run, moving tracers let the edges of a CME spread in longitude."""
+    settings = {
+        **HYDRO_2D,
+        "nlon": 64,
+        "v_boundary": V_BOUNDARY[::2],
+        "b_boundary": B_BOUNDARY[::2],
+    }
+    fixed = _model(**settings)
+    fixed.solve(make_cmes(), streak_carr=STREAK_CARR)
+    moving = _model(tracers_2d=True, **settings)
+    moving.solve(make_cmes(), streak_carr=STREAK_CARR)
+
+    np.testing.assert_array_equal(moving.v_grid.value, fixed.v_grid.value)
+    assert not hasattr(fixed, "cme_particles_lon")
+
+    # Every tracer radius has a longitude
+    for lon, radius in (
+        (moving.cme_particles_lon, moving.cme_particles_r),
+        (moving.hcs_particles_lon, moving.hcs_particles_r[:, :, 0, :]),
+        (moving.streak_particles_lon, moving.streak_particles_r),
+    ):
+        np.testing.assert_array_equal(np.isnan(lon.value), np.isnan(radius.value))
+
+    def front_width(model):
+        coords = model.cmes[0].coords[np.argmin(np.abs(model.time_out - 1.5 * u.day))]
+        return np.ptp(coords["lon"][coords["front_id"] == 1])
+
+    assert front_width(moving) > front_width(fixed) + 1 * u.deg
+
+    moving._data_dir_ = str(
+        tmp_path
+    )  # keep the test output out of the user data folder
+    loaded, _ = s.load_SURF_run(moving.save(tag="tracers"))
+    assert loaded.tracers_2d
+    for name in ("cme_particles_lon", "hcs_particles_lon", "streak_particles_lon"):
+        np.testing.assert_array_equal(
+            getattr(loaded, name).value, getattr(moving, name).value
+        )
+
+
+def test_tracers_2d_needs_the_2d_solver_and_a_single_solve():
+    with pytest.raises(ValueError, match="tracers_2d"):
+        _model(solver="hydro", lon_out=0 * u.deg, tracers_2d=True)
+    model = _model(tracers_2d=True, **HYDRO_2D)
+    with pytest.raises(ValueError, match="tracers_2d"):
+        s.solve_chunked(model, [], chunk_simtime=1 * u.day, verbose=False)
+
+
 @pytest.mark.parametrize(
     "settings",
     [

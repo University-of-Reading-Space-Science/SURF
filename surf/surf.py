@@ -542,18 +542,36 @@ class ConeCME:
             good_back = np.isfinite(r_back)
             has_cme = np.any(good_front, axis=1) | np.any(good_back, axis=1)
 
+            # Tracers that moved in longitude have their own longitudes at each time
+            tracer_lon = getattr(model, "cme_particles_lon", None)
+            if tracer_lon is not None:
+                cme_lon = self.longitude.to_value(u.rad)
+                relative = tracer_lon[cme_id].to_value(u.rad) - cme_lon
+                relative = (relative + np.pi) % (2 * np.pi) - np.pi
+                tracer_lon = ((relative + cme_lon) * u.rad).to_value(lon_unit)
+
             def boundary(j):
                 # Only keep good values
                 gf, gb = good_front[j], good_back[j]
                 front_id = np.hstack(
                     [np.ones(np.count_nonzero(gf)), np.zeros(np.count_nonzero(gb))]
                 )
-                return (
-                    front_id,
-                    np.hstack([lon_front[gf], lon_back[gb]]),
-                    np.hstack([r_front_out[j, gf], r_back_out[j, gb]]),
-                    np.hstack([v_front[j, gf], v_back[j, gb]]),
-                )
+                lons = [lon_front[gf], lon_back[gb]]
+                cme_r = [r_front_out[j, gf], r_back_out[j, gb]]
+                cme_v = [v_front[j, gf], v_back[j, gb]]
+                if tracer_lon is not None:
+                    # Keep the front in order of increasing longitude and the back
+                    # decreasing, as the tracers need not stay in order
+                    lons = [
+                        tracer_lon[j, 0, id_sort_inc][gf],
+                        tracer_lon[j, 1, id_sort_dec][gb],
+                    ]
+                    for side, sign in enumerate((1, -1)):
+                        order = np.argsort(sign * lons[side], kind="stable")
+                        lons[side] = lons[side][order]
+                        cme_r[side] = cme_r[side][order]
+                        cme_v[side] = cme_v[side][order]
+                return front_id, np.hstack(lons), np.hstack(cme_r), np.hstack(cme_v)
 
         # Save out coords to the coords dict at each time step. Units are made once here, as
         # composing a unit such as km/s is slow.
@@ -730,6 +748,27 @@ class ConeCME:
         return arrival_stats
 
 
+def _sample_longitude(group, times):
+    """
+    Interpolate the longitude of a tracer that moves in longitude to the given times.
+
+    Args:
+        group: Dictionary of the tracer's recorded times 't' and longitudes 'lon', in rad.
+        times: Times to interpolate to, in the units of the recorded times.
+
+    Returns:
+        lon_out: Longitude at each time, between 0 and 2 pi, and NaN outside the record.
+                 None if there is no record.
+    """
+    valid = ~np.isnan(group["lon"])
+    if not np.any(valid):
+        return None
+    # Interpolate across the jump at 2 pi
+    lon = np.unwrap(group["lon"][valid])
+    lon_out = np.interp(times, group["t"][valid], lon, left=np.nan, right=np.nan)
+    return np.mod(lon_out, 2 * np.pi)
+
+
 def _sample_trajectory(group, times, with_v=False):
     """
     Interpolate a particle trajectory from the compressible solvers onto the output times.
@@ -835,6 +874,7 @@ class SURF:
         mhd_boundary=None,
         mhd_gravity=False,
         spinup=True,
+        tracers_2d=False,
     ):
         """
         Initialise the SURF model instance.
@@ -918,6 +958,14 @@ class SURF:
                           With a 'time' key (seconds), arrays are time series of shape
                           (nt,) or (nt, number of solved longitudes). See docs/mhd.md.
             mhd_gravity: Include solar gravity in MHD momentum and energy (default False).
+            tracers_2d: If True, the CME, HCS and streakline tracers of the 'hydro-2d' solver
+                        move through the plane with the plasma, and their longitudes are
+                        stored in cme_particles_lon, hcs_particles_lon and
+                        streak_particles_lon, in radians. CME boundaries and arrivals use
+                        these longitudes. b_grid is still drawn as if each HCS tracer were
+                        on the longitude it left the Sun on, and chunked runs are not
+                        supported. By default (False) each tracer stays on that longitude
+                        and moves with its radial speed.
         """
 
         # some constants and units
@@ -950,6 +998,9 @@ class SURF:
         if not self.mhd and (mhd_boundary is not None or mhd_gravity):
             raise ValueError("mhd_boundary and mhd_gravity require an MHD solver")
         self.mhd_gravity = bool(mhd_gravity)
+        self.tracers_2d = bool(tracers_2d)
+        if self.tracers_2d and not self.solver_2d:
+            raise ValueError("tracers_2d requires the 'hydro-2d' solver")
 
         # Store parallel computation flag
         self.parallel = parallel
@@ -2151,6 +2202,50 @@ class SURF:
             final_streak_r,
         )
 
+    def _store_tracer_longitudes(self, particle_data, n_cme, n_hcs_max, streak_times):
+        """
+        Store the longitudes of tracers that moved through the plane with the plasma.
+
+        Each array matches the array of tracer radii of the same name. Its last axis is
+        the model longitude each tracer was injected on, and its values are the longitude
+        the tracer has reached, in radians.
+
+        Args:
+            particle_data: Tracer trajectories of each longitude, or None where there are none
+            n_cme: Number of CMEs
+            n_hcs_max: Maximum number of HCS particles
+            streak_times: Streakline timing data
+
+        Returns:
+            None
+        """
+        time_out = self.time_out.value
+        cme_lon = np.full((n_cme, self.nt_out, 2, self.nlon), np.nan)
+        hcs_lon = np.full((n_hcs_max, self.nt_out, self.nlon), np.nan)
+        streak_lon = np.full((self.nt_out, *streak_times.shape[1:3], self.nlon), np.nan)
+        for i, lon_particles in enumerate(particle_data):
+            if lon_particles is None:
+                continue
+            for name, group in lon_particles["groups"].items():
+                lon_out = _sample_longitude(group, time_out)
+                if lon_out is None:
+                    continue
+                # Groups are named cme_<n>_<edge>, hcs_<n> and streak_<n>_rot_<m>
+                parts = name.split("_")
+                if parts[0] == "cme" and int(parts[1]) < n_cme:
+                    edge = 0 if parts[2] == "leading" else 1
+                    cme_lon[int(parts[1]), :, edge, i] = lon_out
+                elif parts[0] == "hcs" and int(parts[1]) < n_hcs_max:
+                    hcs_lon[int(parts[1]), :, i] = lon_out
+                elif parts[0] == "streak":
+                    streak_lon[:, int(parts[1]), int(parts[3]), i] = lon_out
+
+        self.cme_particles_lon = cme_lon * u.rad
+        if self.track_b:
+            self.hcs_particles_lon = hcs_lon * u.rad
+        if self.track_streak:
+            self.streak_particles_lon = streak_lon * u.rad
+
     def _process_plane_compressible(self, n_cme, n_hcs_max, streak_times):
         """
         Process every longitude together using the 2D compressible solver.
@@ -2200,8 +2295,11 @@ class SURF:
             lon=self.lon.to_value(u.rad),
             dlon=self.dlon.to_value(u.rad),
             tracers=[lon_tracers[:4] for lon_tracers in tracers],
+            tracers_2d=self.tracers_2d,
             **initial,
         )
+        if self.tracers_2d:
+            self._store_tracer_longitudes(particle_data, n_cme, n_hcs_max, streak_times)
         self.v_grid = v << self.kms
         self.rho_grid = rho << rho_unit
         self.temp_grid = temp << u.K
@@ -2837,6 +2935,10 @@ class SURF:
             "track_streak",
             "compressible",
             "solver",
+            "tracers_2d",
+            "cme_particles_lon",
+            "hcs_particles_lon",
+            "streak_particles_lon",
             "mhd_gravity",
             "br_grid",
             "bt_grid",
@@ -3232,6 +3334,9 @@ def solve_chunked(
     model : SURF
         The same model instance, with concatenated output grids.
     """
+    if model.tracers_2d:
+        raise ValueError("Chunked runs do not yet support tracers_2d")
+
     chunk_simtime = chunk_simtime.to(u.s)
     total_simtime = model.simtime.to(u.s)
 
@@ -4486,6 +4591,8 @@ def _tracers_to_km(particle_data_si):
             "active": group_data["active"],
             "n_particles": group_data["n_particles"],
         }
+        if "lon" in group_data:
+            particle_data["groups"][group_name]["lon"] = np.asarray(group_data["lon"])
     return particle_data
 
 
@@ -4505,6 +4612,7 @@ def solve_plane_compressible(
     rho_init_kgm3=None,
     T_init_K=None,
     vt_init_kms=None,
+    tracers_2d=False,
 ):
     """
     Solve the solar wind in the equatorial plane with the 2D compressible solver.
@@ -4544,6 +4652,10 @@ def solve_plane_compressible(
     v_init_kms, rho_init_kgm3, T_init_K, vt_init_kms : array, optional
         Initial speed (km/s), mass density (kg/m³), temperature (K) and tangential speed
         (km/s) for a restart, shape (nr, nlon)
+    tracers_2d : bool, optional
+        If True, the tracers move through the plane with the plasma and their groups
+        include their longitudes, 'lon', in radians. By default each tracer stays on its
+        longitude and moves with the radial speed there.
 
     Returns
     -------
@@ -4611,6 +4723,7 @@ def solve_plane_compressible(
         T_init=T_init_K,
         vt_init=vt_init_kms * KM_TO_M if vt_init_kms is not None else None,
         n_skip=n_spinup,
+        tracers_2d=tracers_2d,
     )
 
     # Convert to SURF units in place, as these arrays are large
@@ -5273,6 +5386,8 @@ def load_SURF_run(filepath):
                 key: dataset[()] for key, dataset in data["mhd_boundary"].items()
             }
             constructor_kwargs["mhd_gravity"] = bool(data["mhd_gravity"][()])
+        if "tracers_2d" in data:
+            constructor_kwargs["tracers_2d"] = bool(data["tracers_2d"][()])
 
         if track_b:
             constructor_kwargs["b_boundary"] = b_boundary
@@ -5340,6 +5455,11 @@ def load_SURF_run(filepath):
                 data["streak_particles_r"].attrs["unit"]
             )
             model.streak_lon_r0 = data["streak_lon_r0"][()]
+
+        # Longitudes of tracers that moved through the plane
+        for name in ("cme_particles_lon", "hcs_particles_lon", "streak_particles_lon"):
+            if name in data:
+                setattr(model, name, data[name][()] * unit(data[name].attrs["unit"]))
 
         # Create list of the ConeCMEs
         cme_list = []
