@@ -873,6 +873,326 @@ def test_hydro_2d_rejects_configurations_it_does_not_support(settings):
 
 
 # ----------------------------------------------------------------------------
+# Verification of the 3D (radius, longitude, latitude) hydro solver
+# ----------------------------------------------------------------------------
+
+
+def _solve_volume(shape, lat_edges, lon=None, dphi=None):
+    """Run the 3D solver for a boundary pulse of the given shape in latitude and longitude."""
+    shape = np.asarray(shape, dtype=float)
+    r, t_out, *boundary, bc_times = _pulse_inputs(shape.ravel())
+    boundary = [samples.reshape(-1, *shape.shape) for samples in boundary]
+    solver = ss.CompressibleSolver3D(
+        r, lat_edges, shape.shape[1], cfl=0.7, lon=lon, dphi=dphi
+    )
+    return solver.solve(t_out, *boundary, bc_times)
+
+
+def test_hydro_3d_with_one_column_matches_the_1d_solver():
+    """A single column has no neighbours, leaving the 1D solver's equations."""
+    r, t_out, v_bc, rho_bc, T_bc, bc_times = _pulse_inputs([1.0])
+    volume = _solve_volume([[1.0]], np.deg2rad([20.0, 30.0]))
+    radial = ss.CompressibleSolver(r, cfl=0.7, time_integration="rk2").solve(
+        t_out, v_bc[:, 0], rho_bc[:, 0], T_bc[:, 0], bc_times=bc_times
+    )
+    for key in ("v", "rho", "T"):
+        np.testing.assert_allclose(volume[key][0, :, :, 0], radial[key], rtol=1e-9)
+    assert not volume["vt"].any()
+    assert not volume["vn"].any()
+
+
+def test_hydro_3d_with_one_thin_latitude_matches_the_2d_solver():
+    """A thin band of latitude on the equator leaves the 2D solver's equations."""
+    shape = np.zeros(12)
+    shape[[4, 5, 6]] = [0.5, 1.0, 0.5]
+    volume = _solve_volume([shape], np.array([-1e-4, 1e-4]))
+    plane = _solve_plane(shape)
+    for key in ("v", "rho", "T"):
+        np.testing.assert_allclose(volume[key][0], plane[key], rtol=1e-7)
+    np.testing.assert_allclose(
+        volume["vt"][0], plane["vt"], rtol=0, atol=1e-7 * np.abs(plane["vt"]).max()
+    )
+    assert not volume["vn"].any()
+
+
+def test_hydro_3d_uniform_boundary_stays_radial():
+    """With no structure in the boundary there is no flow between columns."""
+    lat_edges = np.arcsin(np.linspace(-0.2, 0.7, 7))
+    lon = 0.1 * np.arange(5)
+    volume = _solve_volume(np.ones((6, 5)), lat_edges, lon=lon, dphi=0.1)
+    assert not volume["vt"].any()
+    assert not volume["vn"].any()
+    for key in ("v", "rho", "T"):
+        assert np.ptp(volume[key], axis=(0, 3)).max() == 0
+
+
+def _step_volume(solver, rho, v, p, vt, vn, dt):
+    """Take one Euler step of the 3D solver from the given state.
+
+    Returns the conserved states before and after the step, and the radial fluxes.
+    """
+    r, gamma = solver.r, solver.gamma
+    nlon, nlat, nr = rho.shape
+    U = np.empty((nlon, nlat, nr, 5))
+    U[..., 0] = rho
+    U[..., 1] = rho * v
+    U[..., 2] = p / (gamma - 1) + 0.5 * rho * (v**2 + vt**2 + vn**2)
+    U[..., 3] = rho * r * solver.cos_lat[:, None] * vt
+    U[..., 4] = rho * r * vn
+    U_new = np.empty_like(U)
+    q = np.empty_like(U)
+    ss._primitives_3d(U, r, solver.cos_lat, gamma, q)
+    flux_r = np.empty((nlon, nlat, nr + 1, 5))
+    ss._step_euler_3d(
+        U,
+        U_new,
+        q[:, :, 0, :3].copy(),
+        r,
+        solver.r_int,
+        solver.A,
+        solver.V,
+        solver.dphi,
+        solver.cos_lat,
+        solver.cos_face,
+        solver.dsin,
+        solver.dlat,
+        dt,
+        gamma,
+        True,
+        solver.left,
+        solver.right,
+        solver.below,
+        solver.above,
+        q,
+        np.zeros((nlon, nlat, nr), dtype=bool),
+        np.empty((max(nlon, nlat, nr), 5)),
+        flux_r,
+        np.zeros((nlat, nr, 2 * nlon, 5)),
+        np.zeros((nlon, nr, 2 * nlat, 5)),
+    )
+    return U, U_new, flux_r
+
+
+def test_hydro_3d_step_conserves_mass_energy_and_angular_momentum():
+    """These change only by what crosses the inner and outer radial boundaries."""
+    rng = np.random.default_rng(2)
+    r = np.arange(30.0, 70.1, 1.5) * 6.957e8
+    nlon, nlat, nr = 8, 6, r.size
+    solver = ss.CompressibleSolver3D(
+        r, np.arcsin(np.linspace(-0.3, 0.6, nlat + 1)), nlon
+    )
+
+    def noisy(scale):
+        return scale * rng.standard_normal((nlon, nlat, nr))
+
+    rho = 5e-19 * (r[0] / r) ** 2 * (1 + noisy(0.1))
+    v = 4e5 * (1 + noisy(0.1))
+    p = rho * ss.K_B_SI * 1e6 * (1 + noisy(0.1)) / ss.M_P_SI
+    vt = noisy(3e4)
+    vn = noisy(3e4)
+    # Nothing crosses an open side whose cells have no flow in latitude
+    vn[:, [0, -1]] = 0
+    dt = 50.0
+    U, U_new, flux_r = _step_volume(solver, rho, v, p, vt, vn, dt)
+
+    # Cell 0 holds the boundary state, so the budget is for the cells beyond it. A
+    # cell's share of its shell is its width in the sine of latitude. Angular momentum
+    # crosses a radial face with the lever arm of that face.
+    share = solver.dsin[:, None]
+    arm = solver.r_int * solver.cos_lat[:, None]
+    for k, lever in ((0, 1.0), (2, 1.0), (3, arm)):
+        through = solver.A * lever * share * flux_r[..., k]
+        gained = (
+            (U_new[:, :, 1:, k] - U[:, :, 1:, k]) * share * solver.V[1:]
+        ).sum() / dt
+        np.testing.assert_allclose(
+            gained,
+            (through[..., 1] - through[..., nr]).sum(),
+            rtol=0,
+            atol=1e-11 * nlon * nlat * np.abs(through).max(),
+        )
+
+
+def test_hydro_3d_rotation_about_another_axis_moves_in_straight_lines():
+    """The geometric terms of the equations hold for a flow that has no special axis.
+
+    Plasma at uniform pressure that rotates as a solid body has no forces on it. For an
+    axis in the equatorial plane, this sets how all three of the momenta change.
+    """
+    r = np.arange(40.0, 60.1, 1.5) * 6.957e8
+    n, width, omega = 8, 0.05, 1.4e-6
+    lat_edges = np.arcsin(0.3 + (np.arange(n + 1) - n / 2) * width)
+    lon = 0.5 + np.arange(n) * width
+    solver = ss.CompressibleSolver3D(r, lat_edges, n, lon=lon, dphi=width)
+    lat = 0.5 * (lat_edges[1:] + lat_edges[:-1])
+    lon, lat, radius = np.meshgrid(lon, lat, r, indexing="ij")
+    rho = np.full(radius.shape, 5e-20)
+    p = rho * ss.K_B_SI * 1e6 / ss.M_P_SI
+    # Rotation about the axis through longitude 0 on the equator
+    vt = -omega * radius * np.sin(lat) * np.cos(lon)
+    vn = omega * radius * np.sin(lon)
+    U, U_new, _ = _step_volume(solver, rho, np.zeros_like(rho), p, vt, vn, dt=1.0)
+
+    # With each parcel in a straight line, the velocity at a fixed place changes at
+    # omega**2 times the distance from the axis, directed away from the axis
+    rate = rho * omega**2 * radius
+    expected = (
+        (1, rate * (np.cos(lat) ** 2 * np.sin(lon) ** 2 + np.sin(lat) ** 2)),
+        (3, rate * np.cos(lat) * np.sin(lon) * np.cos(lon) * radius * np.cos(lat)),
+        (4, rate * np.sin(lat) * np.cos(lat) * np.cos(lon) ** 2 * radius),
+    )
+    inside = (slice(2, -2), slice(2, -2), slice(3, -2))  # away from the boundaries
+    for k, change in expected:
+        np.testing.assert_allclose(
+            (U_new - U)[..., k][inside],
+            change[inside],
+            rtol=0,
+            atol=1e-3 * np.abs(change).max(),
+        )
+    # The density and energy stay as they are
+    for k, size in ((0, rho * omega), (2, rho * omega**3 * radius**2)):
+        assert np.abs((U_new - U)[..., k][inside]).max() < 3e-3 * size.max()
+
+
+def test_hydro_3d_pulse_spreads_alike_into_latitude_and_longitude():
+    """A pulse on the equator drives flow away from itself in every direction."""
+    # Cells of equal width in longitude and in the sine of latitude are alike near
+    # the equator
+    n, width = 9, 0.1
+    lat_edges = np.arcsin((np.arange(n + 1) - n / 2) * width)
+    lon = (np.arange(n) - 4) * width
+    shape = np.zeros((n, n))
+    shape[4, 4] = 1.0
+    pulse = _solve_volume(shape, lat_edges, lon=lon, dphi=width)
+    vt, vn = pulse["vt"], pulse["vn"]
+
+    # Mirror symmetry about the equator and about the central longitude
+    for key in ("v", "rho", "T"):
+        np.testing.assert_allclose(pulse[key][::-1], pulse[key], rtol=1e-9)
+        np.testing.assert_allclose(pulse[key][..., ::-1], pulse[key], rtol=1e-9)
+    np.testing.assert_allclose(vn[::-1], -vn, atol=1e-9 * np.abs(vn).max())
+    np.testing.assert_allclose(vt[..., ::-1], -vt, atol=1e-9 * np.abs(vt).max())
+
+    # The columns beside the pulse have a quiet boundary, but plasma is pushed into them
+    north, south = vn[5, :, :, 4], vn[3, :, :, 4]
+    east, west = vt[4, :, :, 5], vt[4, :, :, 3]
+    assert north.max() > 5e4
+    assert south.min() < -5e4
+    assert east.max() > 5e4
+    assert west.min() < -5e4
+    np.testing.assert_allclose(north, east, rtol=0, atol=0.02 * east.max())
+
+
+def _surf3d(**kwargs):
+    """Return a small SURF3d model of a wedge about Earth and the equator."""
+    map_lat = np.linspace(-np.pi / 2, np.pi / 2, 19) * u.rad
+    map_lon = np.linspace(0, 2 * np.pi, 37) * u.rad
+    settings = {
+        "v_map": np.full((map_lat.size, map_lon.size), 400.0) * (u.km / u.s),
+        "v_map_lat": map_lat,
+        "v_map_long": map_lon,
+        "cr_num": 2080,
+        "cr_lon_init": 180 * u.deg,
+        "latitude_min": -40 * u.deg,
+        "latitude_max": 40 * u.deg,
+        "lon_start": 320 * u.deg,
+        "lon_stop": 40 * u.deg,
+        "r_min": 21.5 * u.solRad,
+        "r_max": 100 * u.solRad,
+        "simtime": 1 * u.day,
+        "dt_scale": 8,
+        "nlon": 32,
+        "nlat": 15,
+        "frame": "sidereal",
+        "track_cmes": False,
+    }
+    settings.update(kwargs)
+    return s.SURF3d(**settings)
+
+
+def _latitude_stack(model, name):
+    """Return a grid of every latitude of a SURF3d model, as one array."""
+    return np.stack([getattr(plane, name).value for plane in model.SURFlat])
+
+
+def test_surf3d_hydro_3d_uniform_wind_matches_hydro():
+    """With no structure in the boundary, every latitude is the 1D solution."""
+    volume = _surf3d(solver="hydro-3d")
+    volume.solve([])
+    radial = _surf3d(solver="hydro")
+    radial.solve([])
+
+    assert volume.nlat > 5
+    assert not _latitude_stack(volume, "vt_grid").any()
+    assert not _latitude_stack(volume, "vn_grid").any()
+    # The two solvers take different time steps, so they agree as far as the spin-up
+    # has settled to the steady wind
+    for name in ("v_grid", "rho_grid", "temp_grid"):
+        np.testing.assert_allclose(
+            _latitude_stack(volume, name), _latitude_stack(radial, name), rtol=1e-6
+        )
+
+
+def test_surf3d_hydro_3d_spreads_a_cme_in_latitude(tmp_path):
+    """A CME pushes plasma into latitudes that it does not reach at the boundary."""
+    cme = s.ConeCME(
+        t_launch=0.1 * u.day,
+        longitude=0 * u.deg,
+        latitude=0 * u.deg,
+        width=30 * u.deg,
+        v=1000 * (u.km / u.s),
+        thickness=5 * u.solRad,
+    )
+    volume = _surf3d(solver="hydro-3d", track_cmes=True)
+    volume.solve([cme])
+    radial = _surf3d(solver="hydro")
+    radial.solve([cme])
+    quiet = _surf3d(solver="hydro")
+    quiet.solve([])
+
+    # The CME is added to the boundary, but is not tracked
+    assert not volume.track_cmes
+    assert len(volume.SURFlat[0].cmes) == 1
+    assert volume.SURFlat[0].cme_particles_r.shape[0] == 0
+
+    # The CME on the equator gives a solution that is mirrored about the equator
+    v, vt, vn = (
+        _latitude_stack(volume, name) for name in ("v_grid", "vt_grid", "vn_grid")
+    )
+    np.testing.assert_allclose(v[::-1], v, rtol=1e-9)
+    np.testing.assert_allclose(vt[::-1], vt, atol=1e-9 * np.abs(vt).max())
+    np.testing.assert_allclose(vn[::-1], -vn, atol=1e-9 * np.abs(vn).max())
+
+    # Beyond the edge of the CME, the 1D solvers see no CME, but the 3D solver does
+    outside = np.flatnonzero(volume.lat > 15 * u.deg)[0]
+    v_radial = radial.SURFlat[outside].v_grid.value
+    np.testing.assert_array_equal(v_radial, quiet.SURFlat[outside].v_grid.value)
+    assert np.abs(v[outside] - v_radial).max() > 50
+    assert vn[outside].max() > 30
+    assert vn[volume.nlat - 1 - outside].min() < -30
+
+    # One latitude of the run can be saved and loaded
+    plane = volume.SURFlat[outside]
+    plane._data_dir_ = str(tmp_path)  # keep the test output out of the user data folder
+    loaded, _ = s.load_SURF_run(plane.save(tag="volume"))
+    for name in ("v_grid", "rho_grid", "temp_grid", "vt_grid", "vn_grid"):
+        np.testing.assert_array_equal(
+            getattr(loaded, name).value, getattr(plane, name).value
+        )
+
+
+def test_hydro_3d_rejects_configurations_it_does_not_support():
+    with pytest.raises(ValueError, match="hydro-3d"):
+        _surf3d(solver="hydro-3d", frame="synodic")
+    with pytest.raises(ValueError, match="poles"):
+        _surf3d(solver="hydro-3d", latitude_max=90 * u.deg)
+    # One latitude of the 3D solver cannot be solved by itself
+    model = _model(solver="hydro-3d", frame="sidereal")
+    with pytest.raises(ValueError, match="SURF3d"):
+        model.solve([])
+
+
+# ----------------------------------------------------------------------------
 # Tests for specific fixes
 # ----------------------------------------------------------------------------
 

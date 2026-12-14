@@ -934,6 +934,9 @@ class SURF:
                                  stored in vt_grid. Needs frame='sidereal' and latitude=0.
                                  With lon_start and lon_stop, the two sides of the range of
                                  longitudes are open boundaries.
+                     'hydro-3d': Compressible HLLC+PLM solver in radius, longitude and
+                                 latitude, run through SURF3d. Adds a northward velocity,
+                                 stored in vn_grid. Needs frame='sidereal'.
                      'mhd': Ideal MHD with HLL+PLM+RK2 and physical vector fields
                      'mhd-pcm': Ideal MHD with HLL+PCM+Euler
             spinup: If True (default), run a spin-up period before t = 0 so the solar wind fills
@@ -985,6 +988,7 @@ class SURF:
         self.solver = solver
         self.pui = solver.endswith("-pui")
         self.solver_2d = solver.endswith("-2d")
+        self.solver_3d = solver.endswith("-3d")
 
         # Auto-determine compressible mode based on solver choice
         self.mhd = solver in ("mhd", "mhd-pcm")
@@ -994,6 +998,7 @@ class SURF:
             "hydro-pcm",
             "hydro-pcm-pui",
             "hydro-2d",
+            "hydro-3d",
         )
         if not self.mhd and (mhd_boundary is not None or mhd_gravity):
             raise ValueError("mhd_boundary and mhd_gravity require an MHD solver")
@@ -1054,10 +1059,11 @@ class SURF:
         # Set up the latitude
         self.latitude = latitude.to(u.rad)
 
-        # The 2D solver's equations are for an inertial frame and the equatorial plane
+        # The 2D and 3D solvers' equations are for an inertial frame
+        if (self.solver_2d or self.solver_3d) and self.frame != "sidereal":
+            raise ValueError(f"The '{solver}' solver requires frame='sidereal'")
+        # The 2D solver's equations are for the equatorial plane
         if self.solver_2d:
-            if self.frame != "sidereal":
-                raise ValueError(f"The '{solver}' solver requires frame='sidereal'")
             if self.latitude != 0 * u.rad:
                 raise ValueError(f"The '{solver}' solver requires latitude=0")
             if self.nlon == 1:
@@ -1255,9 +1261,12 @@ class SURF:
             # Use Fortran order for cache-efficient memory access during solve
             self.rho_grid = self._zeros_grid(rho_unit)
             self.temp_grid = self._zeros_grid(u.K)
-            if self.solver_2d:
+            if self.solver_2d or self.solver_3d:
                 # Speed towards increasing longitude
                 self.vt_grid = self._zeros_grid(self.kms)
+            if self.solver_3d:
+                # Speed towards the north
+                self.vn_grid = self._zeros_grid(self.kms)
             # Note: Grids are initialized to zero here and will be populated during solve()
             # Compute typical solar wind values at the inner boundary for use in
             # setting default CME values. Map typical 1 AU values to the model inner boundary
@@ -2513,20 +2522,15 @@ class SURF:
         # A restart needs no spin-up
         self._set_time_grid(buffertime=0 * u.s)
 
-    def solve(self, cme_list, streak_carr=empty_array * u.rad, save=False, tag=""):
+    def _prepare_inputs(self, cme_list):
         """
-        Solve SURF for the provided longitudinal boundary conditions and cme list. Updates the
-        SURF.v_grid
+        Build the inner boundary time series, with the CMEs added to them, and the storage for
+        the CME tracers.
         Args:
             cme_list: A list of ConeCME instances to use in solving SURF
-            streak_carr: An numpy array of Carrington longitudes from which to trace streaklines,
-                         units of radians.
-            save: Boolean, if True saves model output to HDF5 file
-            tag: String, appended to the filename of saved solution.
         Returns:
-            None
+            n_cme_tracers: The number of CMEs to track
         """
-
         # Update model_params with current alpha and gamma values
         # (in case user changed them after initialization)
         self.model_params = self._model_params()
@@ -2584,6 +2588,27 @@ class SURF:
             np.full((n_cme_tracers, self.nt_out, 2, self.nlon), np.nan)
             * u.dimensionless_unscaled
         )
+        return n_cme_tracers
+
+    def solve(self, cme_list, streak_carr=empty_array * u.rad, save=False, tag=""):
+        """
+        Solve SURF for the provided longitudinal boundary conditions and cme list. Updates the
+        SURF.v_grid
+        Args:
+            cme_list: A list of ConeCME instances to use in solving SURF
+            streak_carr: An numpy array of Carrington longitudes from which to trace streaklines,
+                         units of radians.
+            save: Boolean, if True saves model output to HDF5 file
+            tag: String, appended to the filename of saved solution.
+        Returns:
+            None
+        """
+        if self.solver_3d:
+            raise ValueError(
+                f"The '{self.solver}' solver joins the latitudes together. "
+                "Solve it with SURF3d"
+            )
+        n_cme_tracers = self._prepare_inputs(cme_list)
 
         # ======================================================================
         # Set up the HCS test particle position field
@@ -2967,6 +2992,7 @@ class SURF:
             "rho_grid",
             "temp_grid",
             "vt_grid",
+            "vn_grid",
         ]
 
         for k, v in self.__dict__.items():
@@ -3021,7 +3047,7 @@ class SURF:
                     dset.attrs["unit"] = v.unit.to_string()
 
                 # Add dimension labels for grid arrays
-                if k in ["rho_grid", "temp_grid", "vt_grid"]:
+                if k in ["rho_grid", "temp_grid", "vt_grid", "vn_grid"]:
                     dset.dims[0].label = "time"
                     dset.dims[1].label = "radius"
                     dset.dims[2].label = "longitude"
@@ -3062,8 +3088,12 @@ class SURF3d:
     user to specify the magnetic field, density or temperature at each latiitude. For hydro runs,
     the density and temperature are computed from the empirical OMNI relations.
 
+    The latitudes are solved one at a time, except by the 'hydro-3d' solver, which solves them
+    together.
+
     Attributes inherited from SURF. Additional:
         lat: The list of latitudes of individual SURF runs, in radians from the equator
+        lat_edges: The latitudes of the edges of the latitude bins, in radians
         nlat: The number of latitudes simulated
         SURFlat: List of individual SURF model classes at each latitude
         v_in: a list of Carrington longitude solar wind profiles at each simulated latitude
@@ -3095,6 +3125,7 @@ class SURF3d:
         track_cmes=True,
         mhd_boundary=None,
         mhd_gravity=False,
+        frame="synodic",
     ):
         """
         Initialise the SURF3D instance.
@@ -3123,10 +3154,17 @@ class SURF3d:
             dr: Radial grid spacing.
             v_max: Maximum model speed, used with dr to set the CFL time step.
             gamma: Effective adiabatic index passed to each SURF model. Defaults to 1.5.
-            solver: SURF solver to use. Defaults to 'huxt'.
-            track_cmes: Boolean, whether to track CMEs in the simulation.
+            solver: SURF solver to use. Defaults to 'huxt'. The 'hydro-3d' solver solves the
+                    latitudes together, so that plasma can flow between them. Its range of
+                    latitudes must stop short of the poles, and has open boundaries at its
+                    two sides. It needs frame='sidereal' and runs on one core.
+            track_cmes: Boolean, whether to track CMEs in the simulation. The 'hydro-3d' solver
+                        adds CMEs at the inner boundary but cannot yet track them, so it sets
+                        this to False.
             mhd_boundary: MHD boundary configuration shared by all radial latitude slices.
             mhd_gravity: Include solar gravity in each MHD slice.
+            frame: String, either 'synodic' or 'sidereal', specifying the rotating frame of
+                   reference. Defaults to 'synodic'.
         """
 
         # Define latitude grid
@@ -3135,7 +3173,21 @@ class SURF3d:
         self.lat, self.nlat = latitude_grid(
             self.latitude_min, self.latitude_max, nlat=nlat
         )
+        # The latitude bins have equal widths in the sine of latitude
+        dsinlat = 2 / (surf_constants()["nlat"] if nlat is None else nlat)
+        sinlat_edges = np.append(
+            np.sin(self.lat) - dsinlat / 2, np.sin(self.lat[-1]) + dsinlat / 2
+        )
+        self.lat_edges = np.arcsin(np.clip(sinlat_edges.value, -1, 1)) * u.rad
+        self.solver = solver
         self.track_cmes = track_cmes
+        if solver == "hydro-3d":
+            if np.abs(self.lat_edges).max() >= (np.pi / 2) * u.rad:
+                raise ValueError(
+                    f"The '{solver}' solver cannot reach the poles. Reduce the range from "
+                    "latitude_min to latitude_max"
+                )
+            self.track_cmes = False
 
         if len(v_map_lat) != len(v_map[:, 1]):
             raise ValueError("v_map_lat and v_map[:, 1] must have the same length")
@@ -3184,6 +3236,7 @@ class SURF3d:
                     track_cmes=self.track_cmes,
                     mhd_boundary=mhd_boundary,
                     mhd_gravity=mhd_gravity,
+                    frame=frame,
                 )
             )
 
@@ -3195,8 +3248,53 @@ class SURF3d:
         Returns:
             None
         """
+        if self.solver == "hydro-3d":
+            self._solve_volume(cme_list)
+            return
         for model in self.SURFlat:
             model.solve(cme_list)
+
+    def _solve_volume(self, cme_list):
+        """
+        Compute the solution at every latitude together, with the 3D hydro solver.
+        Args:
+            cme_list: A list of ConeCME objects to solve
+        Returns:
+            None
+        """
+        for model in self.SURFlat:
+            model._prepare_inputs(cme_list)
+
+        first = self.SURFlat[0]
+        rgrid_km = (first.rrel.value - first.rrel.value[0]) * 695700.0 + first.r[0].to(
+            "km"
+        ).value
+        boundary = {
+            key: np.stack(
+                [getattr(model, name).value for model in self.SURFlat], axis=1
+            )
+            for key, name in (
+                ("v_bc_kms", "input_v_ts"),
+                ("rho_bc_kgm3", "input_rho_ts"),
+                ("T_bc_K", "input_temp_ts"),
+            )
+        }
+        grids = solve_volume_compressible(
+            **boundary,
+            model_time=first.model_time.value,
+            time_out=first.time_out.value,
+            r_grid=rgrid_km,
+            lat_edges=self.lat_edges.to_value(u.rad),
+            gamma=first.gamma,
+            riemann=_compressible_method_from_solver(self.solver),
+            lon=first.lon.to_value(u.rad),
+            dlon=first.dlon.to_value(u.rad),
+        )
+        units = (first.kms, rho_unit, u.K, first.kms, first.kms)
+        names = ("v_grid", "rho_grid", "temp_grid", "vt_grid", "vn_grid")
+        for i, model in enumerate(self.SURFlat):
+            for name, grid, unit in zip(names, grids, units, strict=True):
+                setattr(model, name, grid[i] << unit)
 
 
 def surf_constants():
@@ -3238,6 +3336,7 @@ def surf_constants():
         "hydro-pcm",
         "hydro-pcm-pui",
         "hydro-2d",
+        "hydro-3d",
         "mhd",
         "mhd-pcm",
     )
@@ -3736,6 +3835,7 @@ def _compressible_method_from_solver(solver_name):
         "hydro-pcm": "hllc-pcm",
         "hydro-pcm-pui": "hllc-pcm",
         "hydro-2d": "hllc-plm-rk2",
+        "hydro-3d": "hllc-plm-rk2",
     }
     if solver_name not in method_map:
         raise ValueError(f"Solver '{solver_name}' is not a compressible solver.")
@@ -4739,6 +4839,93 @@ def solve_plane_compressible(
     return v_out_kms, results["rho"], results["T"], vt_out_kms, particle_data
 
 
+def solve_volume_compressible(
+    v_bc_kms,
+    rho_bc_kgm3,
+    T_bc_K,
+    model_time,
+    time_out,
+    r_grid,
+    lat_edges,
+    gamma=1.5,
+    riemann="hllc-plm-rk2",
+    lon=None,
+    dlon=None,
+):
+    """Solve the 3D (radius, longitude, latitude) compressible equations.
+
+    The longitudes and latitudes are advanced together, so plasma can flow between them.
+    The frame is inertial. The inner boundary is the same as that of the 1D solvers.
+
+    Parameters
+    ----------
+    v_bc_kms : ndarray
+        Inner-boundary radial speed, in km/s, with shape (len(model_time), nlat, nlon).
+    rho_bc_kgm3 : ndarray
+        Inner-boundary density, in kg/m^3, with the same shape.
+    T_bc_K : ndarray
+        Inner-boundary temperature, in K, with the same shape.
+    model_time : ndarray
+        Model times of the inner boundary samples, in s.
+    time_out : ndarray
+        Output times, in s.
+    r_grid : ndarray
+        Radial cell centres, in km.
+    lat_edges : ndarray
+        Latitudes of the edges of the latitude bins, in rad, from south to north. The
+        two outermost edges are open boundaries.
+    gamma : float, optional
+        Adiabatic index.
+    riemann : str, optional
+        Solver configuration: ``'hllc-pcm'``, ``'hllc-plm'`` or ``'hllc-plm-rk2'``.
+    lon : ndarray, optional
+        Longitude of each column, in rad, for a limited range of longitudes. The
+        default is for the columns to be equally spaced around 360 degrees.
+    dlon : float, optional
+        Cell width in longitude, in rad. Required with ``lon``.
+
+    Returns
+    -------
+    tuple
+        The radial speed in km/s, density in kg/m^3, temperature in K, and the speeds
+        towards increasing longitude and towards the north in km/s. Each has shape
+        (nlat, len(time_out), len(r_grid), nlon).
+    """
+    from surf.surf_solvers import CompressibleSolver3D
+
+    KM_TO_M = 1e3  # m/km
+
+    # Output times for the solver, including spin-up snapshots
+    t_grid, n_spinup = _compressible_output_times(model_time, time_out, restart=False)
+
+    parts = riemann.lower().split("-")
+    solver = CompressibleSolver3D(
+        r_grid * KM_TO_M,
+        lat_edges,
+        v_bc_kms.shape[2],
+        gamma=gamma,
+        cfl=0.7 if "plm" in riemann else 0.8,
+        reconstruction=parts[1] if len(parts) > 1 else "plm",
+        time_integration=parts[2] if len(parts) > 2 else "euler",
+        lon=lon,
+        dphi=dlon,
+    )
+    results = solver.solve(
+        t_grid=t_grid,
+        v_bc=v_bc_kms * KM_TO_M,
+        rho_bc=rho_bc_kgm3,
+        T_bc=T_bc_K,
+        bc_times=model_time,
+        n_skip=n_spinup,
+    )
+
+    # Convert to SURF units in place, as these arrays are large
+    for key in ("v", "vt", "vn"):
+        results[key] /= KM_TO_M
+
+    return results["v"], results["rho"], results["T"], results["vt"], results["vn"]
+
+
 @jit(nopython=True, nogil=True, cache=surf_constants()["numba_cache"])
 def solve_radial(
     vinput,
@@ -5444,10 +5631,11 @@ def load_SURF_run(filepath):
                 model.temp_grid = data["temp_grid"][()] << unit(
                     data["temp_grid"].attrs["unit"]
                 )
-            if "vt_grid" in data:
-                model.vt_grid = data["vt_grid"][()] << unit(
-                    data["vt_grid"].attrs["unit"]
-                )
+            for name in ("vt_grid", "vn_grid"):
+                if name in data:
+                    setattr(
+                        model, name, data[name][()] << unit(data[name].attrs["unit"])
+                    )
 
         if track_streak:
             model.track_streak = track_streak

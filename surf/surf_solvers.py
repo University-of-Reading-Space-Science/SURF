@@ -10,6 +10,7 @@ __all__ = [
     "M_P_SI",
     "CompressibleSolver",
     "CompressibleSolver2D",
+    "CompressibleSolver3D",
     "benchmark_solvers",
     "create_solver",
     "list_available_methods",
@@ -2530,6 +2531,66 @@ def _run_hydro_2d(
     return time
 
 
+def _longitude_neighbours(nlon, lon=None, dphi=None):
+    """Lay out the longitudes of a solver and find each cell's neighbours.
+
+    Parameters
+    ----------
+    nlon : int
+        Number of longitudes.
+    lon : array_like, optional
+        Longitude of each cell centre, in rad. Defaults to equally spaced longitudes
+        around 360 degrees. Cells one width apart are neighbours, in whatever order
+        they are given and across 360 degrees.
+    dphi : float, optional
+        Cell width in longitude, in rad. Required with ``lon``.
+
+    Returns
+    -------
+    tuple
+        The number of longitudes, their cell centres and width in rad, and the
+        indices of the cells on the left and right of each, with -1 at an open side.
+    """
+    if not isinstance(nlon, (int, np.integer)) or nlon < 1:
+        raise ValueError("nlon must be a positive integer")
+    nlon = int(nlon)
+
+    # Number each cell by its place around the circle, in units of the cell width
+    if lon is None:
+        dphi = 2.0 * np.pi / nlon
+        lon = (np.arange(nlon) + 0.5) * dphi
+        places = np.arange(nlon)
+        n_circle = nlon
+    else:
+        lon = np.ascontiguousarray(lon, dtype=float)
+        if lon.shape != (nlon,) or dphi is None or dphi <= 0:
+            raise ValueError("lon needs nlon longitudes and a positive dphi")
+        dphi = float(dphi)
+        offsets = (lon - lon[0]) / dphi
+        places = np.rint(offsets).astype(np.int64)
+        if np.any(np.abs(offsets - places) > 1e-6):
+            raise ValueError("lon must be spaced by whole multiples of dphi")
+        # Cells only meet across 360 degrees if a whole number of them fit round it
+        n_circle = int(np.rint(2.0 * np.pi / dphi))
+        if abs(n_circle * dphi - 2.0 * np.pi) > 1e-6 * dphi:
+            n_circle = 0
+    if n_circle:
+        places = places % n_circle
+    index = {int(place): j for j, place in enumerate(places)}
+    if len(index) != nlon:
+        raise ValueError("lon must not repeat a longitude")
+
+    left = np.empty(nlon, dtype=np.int64)
+    right = np.empty(nlon, dtype=np.int64)
+    for j, place in enumerate(places):
+        before, after = int(place) - 1, int(place) + 1
+        if n_circle:
+            before, after = before % n_circle, after % n_circle
+        left[j] = index.get(before, -1)
+        right[j] = index.get(after, -1)
+    return nlon, lon, dphi, left, right
+
+
 class CompressibleSolver2D(CompressibleSolver):
     """Solve the Euler equations in radius and longitude with an HLLC flux.
 
@@ -2610,45 +2671,9 @@ class CompressibleSolver2D(CompressibleSolver):
             reconstruction=reconstruction,
             time_integration=time_integration,
         )
-        if not isinstance(nlon, (int, np.integer)) or nlon < 1:
-            raise ValueError("nlon must be a positive integer")
-        self.nlon = int(nlon)
-
-        # Number each cell by its place around the circle, in units of the cell width
-        if lon is None:
-            self.dphi = 2.0 * np.pi / self.nlon
-            self.lon = (np.arange(self.nlon) + 0.5) * self.dphi
-            places = np.arange(self.nlon)
-            n_circle = self.nlon
-        else:
-            lon = np.ascontiguousarray(lon, dtype=float)
-            self.lon = lon
-            if lon.shape != (self.nlon,) or dphi is None or dphi <= 0:
-                raise ValueError("lon needs nlon longitudes and a positive dphi")
-            self.dphi = float(dphi)
-            offsets = (lon - lon[0]) / self.dphi
-            places = np.rint(offsets).astype(np.int64)
-            if np.any(np.abs(offsets - places) > 1e-6):
-                raise ValueError("lon must be spaced by whole multiples of dphi")
-            # Cells only meet across 360 degrees if a whole number of them fit round it
-            n_circle = int(np.rint(2.0 * np.pi / self.dphi))
-            if abs(n_circle * self.dphi - 2.0 * np.pi) > 1e-6 * self.dphi:
-                n_circle = 0
-        if n_circle:
-            places = places % n_circle
-        index = {int(place): j for j, place in enumerate(places)}
-        if len(index) != self.nlon:
-            raise ValueError("lon must not repeat a longitude")
-
-        # Index of the cell on each side of every longitude, or -1 at an open side
-        self.left = np.empty(self.nlon, dtype=np.int64)
-        self.right = np.empty(self.nlon, dtype=np.int64)
-        for j, place in enumerate(places):
-            before, after = int(place) - 1, int(place) + 1
-            if n_circle:
-                before, after = before % n_circle, after % n_circle
-            self.left[j] = index.get(before, -1)
-            self.right[j] = index.get(after, -1)
+        self.nlon, self.lon, self.dphi, self.left, self.right = _longitude_neighbours(
+            nlon, lon, dphi
+        )
 
         # State array [rho, rho*vr, E, rho*r*vt] for each longitude
         self.U = np.zeros((self.nlon, self.nr, 4))
@@ -2854,6 +2879,980 @@ class CompressibleSolver2D(CompressibleSolver):
         }
 
 
+# Three-dimensional (radius, longitude, latitude) solver
+#
+# Conserved states are [rho, rho*vr, E, rho*r*cos(lat)*vlon, rho*r*vlat] and primitive
+# states are [rho, vr, p, vlon, vlat], where vlon is the velocity towards increasing
+# longitude and vlat the velocity towards the north. Fluxes are ordered
+# [mass, radial momentum, energy, longitudinal momentum, latitudinal momentum].
+
+
+@njit(cache=NUMBA_CACHE)
+def _riemann_hllc_3d(
+    rho_l, vn_l, va_l, vb_l, p_l, rho_r, vn_r, va_r, vb_r, p_r, gamma, contact
+):
+    """Compute the HLLC flux through a face for states with two transverse velocities.
+
+    Parameters
+    ----------
+    rho_l, vn_l, va_l, vb_l, p_l : float
+        Left density, velocity normal to the face, the two velocities transverse to
+        it, and pressure.
+    rho_r, vn_r, va_r, vb_r, p_r : float
+        The same for the right state.
+    gamma : float
+        Adiabatic index.
+    contact : bool
+        Whether to resolve the contact wave. Without it this is the more diffusive HLL
+        flux, for the faces that lie along a shock.
+
+    Returns
+    -------
+    tuple of float
+        Mass, normal-momentum, energy, and the two transverse-momentum fluxes.
+    """
+    c_l = np.sqrt(gamma * p_l / rho_l)
+    c_r = np.sqrt(gamma * p_r / rho_r)
+    E_l = p_l / (gamma - 1.0) + 0.5 * rho_l * vn_l**2
+    E_l += 0.5 * rho_l * va_l**2 + 0.5 * rho_l * vb_l**2
+    E_r = p_r / (gamma - 1.0) + 0.5 * rho_r * vn_r**2
+    E_r += 0.5 * rho_r * va_r**2 + 0.5 * rho_r * vb_r**2
+
+    # Wave speed estimates
+    S_l = min(vn_l - c_l, vn_r - c_r)
+    S_r = max(vn_l + c_l, vn_r + c_r)
+
+    if S_l >= 0:
+        mass = rho_l * vn_l
+        return mass, mass * vn_l + p_l, (E_l + p_l) * vn_l, mass * va_l, mass * vb_l
+    elif S_r <= 0:
+        mass = rho_r * vn_r
+        return mass, mass * vn_r + p_r, (E_r + p_r) * vn_r, mass * va_r, mass * vb_r
+
+    if not contact:
+        # HLL flux, written so that identical states give exactly their own flux
+        mean = 0.5 * (S_r + S_l) / (S_r - S_l)
+        spread = S_l * S_r / (S_r - S_l)
+        m_l = rho_l * vn_l
+        m_r = rho_r * vn_r
+        f_l = m_l * vn_l + p_l
+        f_r = m_r * vn_r + p_r
+        g_l = (E_l + p_l) * vn_l
+        g_r = (E_r + p_r) * vn_r
+        return (
+            0.5 * (m_l + m_r) - mean * (m_r - m_l) + spread * (rho_r - rho_l),
+            0.5 * (f_l + f_r) - mean * (f_r - f_l) + spread * (m_r - m_l),
+            0.5 * (g_l + g_r) - mean * (g_r - g_l) + spread * (E_r - E_l),
+            0.5 * (m_l * va_l + m_r * va_r)
+            - mean * (m_r * va_r - m_l * va_l)
+            + spread * (rho_r * va_r - rho_l * va_l),
+            0.5 * (m_l * vb_l + m_r * vb_r)
+            - mean * (m_r * vb_r - m_l * vb_l)
+            + spread * (rho_r * vb_r - rho_l * vb_l),
+        )
+
+    # Contact wave speed. The denominator is negative for any physical pair of states.
+    denom = rho_l * (S_l - vn_l) - rho_r * (S_r - vn_r)
+    if denom < 0:
+        S_c = (
+            p_r - p_l + rho_l * vn_l * (S_l - vn_l) - rho_r * vn_r * (S_r - vn_r)
+        ) / denom
+    else:
+        S_c = 0.5 * (vn_l + vn_r)
+
+    # The star states are written as changes from the outer states, so that a face
+    # between identical states at rest carries exactly no mass or energy
+    if S_c >= 0:
+        # Left star state. The transverse velocities are carried with the mass flux.
+        d_rho = rho_l * (S_c - vn_l) / (S_l - S_c)
+        d_E = d_rho * E_l / rho_l + (rho_l + d_rho) * (S_c - vn_l) * (
+            S_c + p_l / (rho_l * (S_l - vn_l))
+        )
+        mass = rho_l * vn_l + S_l * d_rho
+        return (
+            mass,
+            rho_l * vn_l * vn_l + p_l + S_l * (d_rho * S_c + rho_l * (S_c - vn_l)),
+            (E_l + p_l) * vn_l + S_l * d_E,
+            mass * va_l,
+            mass * vb_l,
+        )
+    # Right star state
+    d_rho = rho_r * (S_c - vn_r) / (S_r - S_c)
+    d_E = d_rho * E_r / rho_r + (rho_r + d_rho) * (S_c - vn_r) * (
+        S_c + p_r / (rho_r * (S_r - vn_r))
+    )
+    mass = rho_r * vn_r + S_r * d_rho
+    return (
+        mass,
+        rho_r * vn_r * vn_r + p_r + S_r * (d_rho * S_c + rho_r * (S_c - vn_r)),
+        (E_r + p_r) * vn_r + S_r * d_E,
+        mass * va_r,
+        mass * vb_r,
+    )
+
+
+@njit(cache=NUMBA_CACHE)
+def _primitives_3d(U, r, cos_lat, gamma, q):
+    """Convert the conserved states of the volume to primitive variables.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, with shape (nlon, nlat, nr, 5).
+    r, cos_lat : ndarray
+        Cell-centre radii and the cosine of each cell-centre latitude.
+    gamma : float
+        Adiabatic index.
+    q : ndarray
+        Primitive states, filled in place.
+
+    Returns
+    -------
+    None
+    """
+    for j in range(U.shape[0]):
+        for k in range(U.shape[1]):
+            for i in range(U.shape[2]):
+                rho = max(U[j, k, i, 0], SMALL_RHO)
+                vr = U[j, k, i, 1] / rho
+                vlon = U[j, k, i, 3] / (rho * r[i] * cos_lat[k])
+                vlat = U[j, k, i, 4] / (rho * r[i])
+                kinetic = 0.5 * rho * vr * vr
+                kinetic += 0.5 * rho * vlon * vlon + 0.5 * rho * vlat * vlat
+                eint = (U[j, k, i, 2] - kinetic) / rho
+                q[j, k, i, 0] = rho
+                q[j, k, i, 1] = vr
+                q[j, k, i, 2] = max(rho * eint * (gamma - 1.0), SMALL_P)
+                q[j, k, i, 3] = vlon
+                q[j, k, i, 4] = vlat
+
+
+@njit(cache=NUMBA_CACHE)
+def _radial_fluxes_3d(q, gamma, use_plm, slopes, fluxes):
+    """Compute the fluxes through the radial faces of one column of cells.
+
+    The reconstruction is that of the 1D solver: limited slopes in the interior, a
+    one-sided slope in the boundary cell and linear extrapolation to the outer face.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states of the column, with shape (nr, 5).
+    gamma : float
+        Adiabatic index.
+    use_plm : bool
+        Whether to use PLM reconstruction.
+    slopes : ndarray
+        Work array, with shape (nr, 5).
+    fluxes : ndarray
+        Fluxes through the nr + 1 radial faces, filled in place.
+
+    Returns
+    -------
+    None
+    """
+    nr = q.shape[0]
+    plm = use_plm and nr >= 3
+    for m in range(5):
+        slopes[0, m] = q[1, m] - q[0, m] if plm else 0.0
+        slopes[nr - 1, m] = 0.0
+    for i in range(1, nr - 1):
+        for m in range(5):
+            if plm:
+                slopes[i, m] = _mc_limiter(q[i, m] - q[i - 1, m], q[i + 1, m] - q[i, m])
+            else:
+                slopes[i, m] = 0.0
+
+    weight = 0.5 if use_plm else 0.0
+    for i in range(nr + 1):
+        if i == 0:
+            # Inner boundary
+            lo, hi, w_lo, w_hi = 0, 0, 0.0, 0.0
+        elif i == nr:
+            # Outer boundary - 2nd order extrapolation of the last two cells
+            lo, hi, w_lo, w_hi = nr - 1, nr - 1, -1.0, -1.0
+        else:
+            lo, hi, w_lo, w_hi = i - 1, i, 0.5, 0.5
+        if w_lo < 0:
+            prev = max(nr - 2, 0)
+            rho_l = max(q[lo, 0] + weight * (q[lo, 0] - q[prev, 0]), SMALL_RHO)
+            vr_l = q[lo, 1] + weight * (q[lo, 1] - q[prev, 1])
+            p_l = max(q[lo, 2] + weight * (q[lo, 2] - q[prev, 2]), SMALL_P)
+            vlon_l = q[lo, 3] + weight * (q[lo, 3] - q[prev, 3])
+            vlat_l = q[lo, 4] + weight * (q[lo, 4] - q[prev, 4])
+            rho_r, vr_r, p_r, vlon_r, vlat_r = rho_l, vr_l, p_l, vlon_l, vlat_l
+        else:
+            rho_l = max(q[lo, 0] + w_lo * slopes[lo, 0], SMALL_RHO)
+            vr_l = q[lo, 1] + w_lo * slopes[lo, 1]
+            p_l = max(q[lo, 2] + w_lo * slopes[lo, 2], SMALL_P)
+            vlon_l = q[lo, 3] + w_lo * slopes[lo, 3]
+            vlat_l = q[lo, 4] + w_lo * slopes[lo, 4]
+            rho_r = max(q[hi, 0] - w_hi * slopes[hi, 0], SMALL_RHO)
+            vr_r = q[hi, 1] - w_hi * slopes[hi, 1]
+            p_r = max(q[hi, 2] - w_hi * slopes[hi, 2], SMALL_P)
+            vlon_r = q[hi, 3] - w_hi * slopes[hi, 3]
+            vlat_r = q[hi, 4] - w_hi * slopes[hi, 4]
+        (
+            fluxes[i, 0],
+            fluxes[i, 1],
+            fluxes[i, 2],
+            fluxes[i, 3],
+            fluxes[i, 4],
+        ) = _riemann_hllc_3d(
+            rho_l,
+            vr_l,
+            vlon_l,
+            vlat_l,
+            p_l,
+            rho_r,
+            vr_r,
+            vlon_r,
+            vlat_r,
+            p_r,
+            gamma,
+            True,
+        )
+
+
+@njit(cache=NUMBA_CACHE)
+def _angular_fluxes_3d(q, normal, low, high, gamma, use_plm, shocks, slopes, fluxes):
+    """Compute the fluxes through the faces along a line of cells in longitude or latitude.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states along the line, with shape (n, 5).
+    normal : int
+        Index of the velocity normal to the faces: 3 for a line in longitude and 4
+        for a line in latitude.
+    low, high : ndarray
+        Index of the cell on each side of every cell, or -1 at an open side.
+    gamma : float
+        Adiabatic index.
+    use_plm : bool
+        Whether to use PLM reconstruction.
+    shocks : ndarray
+        Whether each cell of the line lies within a radial shock, as from
+        :func:`_flag_radial_shocks`. The faces of these cells use the HLL flux.
+    slopes : ndarray
+        Work array, with shape (n, 5).
+    fluxes : ndarray
+        Fluxes, with shape (2 * n, 5), filled in place. Entry j is the face on the
+        low side of cell j. Entry n + j is the face on its high side, and is only
+        filled at an open side.
+
+    Returns
+    -------
+    None
+    """
+    n = q.shape[0]
+    other = 7 - normal
+    for j in range(n):
+        jm = low[j]
+        jp = high[j]
+        for m in range(5):
+            # The state beyond an open side is the cell's own, leaving no slope
+            if use_plm and jm >= 0 and jp >= 0:
+                slopes[j, m] = _mc_limiter(q[j, m] - q[jm, m], q[jp, m] - q[j, m])
+            else:
+                slopes[j, m] = 0.0
+
+    for j in range(n):
+        jm = low[j]
+        rho_r = max(q[j, 0] - 0.5 * slopes[j, 0], SMALL_RHO)
+        vr_r = q[j, 1] - 0.5 * slopes[j, 1]
+        p_r = max(q[j, 2] - 0.5 * slopes[j, 2], SMALL_P)
+        vn_r = q[j, normal] - 0.5 * slopes[j, normal]
+        vo_r = q[j, other] - 0.5 * slopes[j, other]
+        if jm >= 0:
+            rho_l = max(q[jm, 0] + 0.5 * slopes[jm, 0], SMALL_RHO)
+            vr_l = q[jm, 1] + 0.5 * slopes[jm, 1]
+            p_l = max(q[jm, 2] + 0.5 * slopes[jm, 2], SMALL_P)
+            vn_l = q[jm, normal] + 0.5 * slopes[jm, normal]
+            vo_l = q[jm, other] + 0.5 * slopes[jm, other]
+            contact = not (shocks[j] or shocks[jm])
+        else:
+            rho_l, vr_l, p_l, vn_l, vo_l = rho_r, vr_r, p_r, vn_r, vo_r
+            contact = True
+        (
+            fluxes[j, 0],
+            fluxes[j, normal],
+            fluxes[j, 2],
+            fluxes[j, 1],
+            fluxes[j, other],
+        ) = _riemann_hllc_3d(
+            rho_l, vn_l, vr_l, vo_l, p_l, rho_r, vn_r, vr_r, vo_r, p_r, gamma, contact
+        )
+
+        if high[j] < 0:
+            f = n + j
+            (
+                fluxes[f, 0],
+                fluxes[f, normal],
+                fluxes[f, 2],
+                fluxes[f, 1],
+                fluxes[f, other],
+            ) = _riemann_hllc_3d(
+                rho_r, vn_r, vr_r, vo_r, p_r, rho_r, vn_r, vr_r, vo_r, p_r, gamma, True
+            )
+
+
+@njit(cache=NUMBA_CACHE)
+def _get_dt_3d(q, min_dx, inv_arc, inv_lat, gamma, cfl):
+    """Return the CFL-limited time step for the volume.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states, with shape (nlon, nlat, nr, 5).
+    min_dx : float
+        Smallest radial cell width.
+    inv_arc, inv_lat : ndarray
+        Reciprocal of each cell's width in longitude and latitude, with shape
+        (nlat, nr).
+    gamma, cfl : float
+        Adiabatic index and CFL number.
+
+    Returns
+    -------
+    float
+        Stable time step. The signal rates of the three directions are summed, as
+        they are updated together.
+    """
+    max_rate = 0.0
+    for j in range(q.shape[0]):
+        for k in range(q.shape[1]):
+            for i in range(q.shape[2]):
+                c = np.sqrt(gamma * q[j, k, i, 2] / q[j, k, i, 0])
+                rate = (abs(q[j, k, i, 1]) + c) / min_dx
+                rate += (abs(q[j, k, i, 3]) + c) * inv_arc[k, i]
+                rate += (abs(q[j, k, i, 4]) + c) * inv_lat[k, i]
+                max_rate = max(max_rate, rate)
+
+    if max_rate == 0:
+        return 1.0
+
+    return cfl / max_rate
+
+
+@njit(cache=NUMBA_CACHE)
+def _set_boundary_3d(U, bc, gamma):
+    """Set the inner-boundary cells, where the flow is radial.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, updated in place.
+    bc : ndarray
+        Inner-boundary density, radial velocity and pressure of each column, with
+        shape (nlon, nlat, 3).
+    gamma : float
+        Adiabatic index.
+
+    Returns
+    -------
+    None
+    """
+    for j in range(U.shape[0]):
+        for k in range(U.shape[1]):
+            U[j, k, 0, 0], U[j, k, 0, 1], U[j, k, 0, 2] = _prim_to_cons(
+                bc[j, k, 0], bc[j, k, 1], bc[j, k, 2], gamma
+            )
+            U[j, k, 0, 3] = 0.0
+            U[j, k, 0, 4] = 0.0
+
+
+@njit(cache=NUMBA_CACHE)
+def _step_euler_3d(
+    U,
+    U_new,
+    bc,
+    r,
+    r_int,
+    A,
+    V,
+    dphi,
+    cos_lat,
+    cos_face,
+    dsin,
+    dlat,
+    dt,
+    gamma,
+    use_plm,
+    left,
+    right,
+    below,
+    above,
+    q,
+    shocks,
+    slopes,
+    flux_r,
+    flux_lon,
+    flux_lat,
+):
+    """Take an unsplit Euler step of the volume, including spherical geometry.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, with shape (nlon, nlat, nr, 5).
+    U_new : ndarray
+        Conserved states after the step, filled in place.
+    bc : ndarray
+        Inner-boundary density, radial velocity and pressure of each column.
+    r, r_int, A, V : ndarray
+        Cell-centre radii, interface radii, interface areas and cell volumes of a
+        full spherical shell.
+    dphi : float
+        Cell width in longitude, in rad.
+    cos_lat, cos_face : ndarray
+        Cosine of the latitude of each cell centre and of each face between cells.
+    dsin, dlat : ndarray
+        Width of each cell in the sine of latitude, and in latitude, in rad.
+    dt, gamma : float
+        Time step and adiabatic index.
+    use_plm : bool
+        Whether to use PLM reconstruction.
+    left, right, below, above : ndarray
+        Index of the cell on each side of every longitude and latitude, or -1 at an
+        open side.
+    q : ndarray
+        Primitive states of U, as from :func:`_primitives_3d`.
+    shocks, slopes, flux_r, flux_lon, flux_lat : ndarray
+        Work arrays.
+
+    Returns
+    -------
+    None
+    """
+    nlon = U.shape[0]
+    nlat = U.shape[1]
+    nr = U.shape[2]
+    for j in range(nlon):
+        for k in range(nlat):
+            _radial_fluxes_3d(q[j, k], gamma, use_plm, slopes, flux_r[j, k])
+            _flag_radial_shocks(q[j, k], shocks[j, k])
+    for k in range(nlat):
+        for i in range(1, nr):
+            _angular_fluxes_3d(
+                q[:, k, i, :],
+                3,
+                left,
+                right,
+                gamma,
+                use_plm,
+                shocks[:, k, i],
+                slopes,
+                flux_lon[k, i],
+            )
+    for j in range(nlon):
+        for i in range(1, nr):
+            _angular_fluxes_3d(
+                q[j, :, i, :],
+                4,
+                below,
+                above,
+                gamma,
+                use_plm,
+                shocks[j, :, i],
+                slopes,
+                flux_lat[j, i],
+            )
+
+    for j in range(nlon):
+        # Face on the high side of this longitude
+        jp = right[j] if right[j] >= 0 else nlon + j
+        for k in range(nlat):
+            kp = above[k] if above[k] >= 0 else nlat + k
+            cos_lo = cos_face[k]
+            cos_hi = cos_face[k + 1]
+            for i in range(1, nr):
+                if V[i] <= 0:
+                    U_new[j, k, i, :] = U[j, k, i, :]
+                    continue
+
+                inv_V = 1.0 / V[i]
+                rho = q[j, k, i, 0]
+                p = q[j, k, i, 2]
+                vlon = q[j, k, i, 3]
+                vlat = q[j, k, i, 4]
+                # (A[i + 1] - A[i]) / V[i] is 2 / r for a thin shell
+                inv_r = 0.5 * (A[i + 1] - A[i]) * inv_V
+                inv_arc = inv_r * dlat[k] / (dphi * dsin[k])
+                f_lo = flux_r[j, k, i]
+                f_hi = flux_r[j, k, i + 1]
+                g_lo = flux_lon[k, i, j]
+                g_hi = flux_lon[k, i, jp]
+                h_lo = flux_lat[j, i, k]
+                h_hi = flux_lat[j, i, kp]
+
+                d_rho = -(A[i + 1] * f_hi[0] - A[i] * f_lo[0]) * inv_V
+                d_rho -= inv_arc * (g_hi[0] - g_lo[0])
+                d_rho -= inv_r * (cos_hi * h_hi[0] - cos_lo * h_lo[0]) / dsin[k]
+
+                # Geometric source terms: pressure and the centrifugal force
+                d_mom = -(A[i + 1] * f_hi[1] - A[i] * f_lo[1]) * inv_V
+                d_mom += p * (A[i + 1] - A[i]) / V[i]
+                d_mom += rho * (vlon * vlon + vlat * vlat) * inv_r
+                d_mom -= inv_arc * (g_hi[1] - g_lo[1])
+                d_mom -= inv_r * (cos_hi * h_hi[1] - cos_lo * h_lo[1]) / dsin[k]
+
+                d_ener = -(A[i + 1] * f_hi[2] - A[i] * f_lo[2]) * inv_V
+                d_ener -= inv_arc * (g_hi[2] - g_lo[2])
+                d_ener -= inv_r * (cos_hi * h_hi[2] - cos_lo * h_lo[2]) / dsin[k]
+
+                # Angular momentum about the polar axis has no source term
+                d_axial = (
+                    -(A[i + 1] * r_int[i + 1] * f_hi[3] - A[i] * r_int[i] * f_lo[3])
+                    * inv_V
+                    * cos_lat[k]
+                )
+                d_axial -= (g_hi[3] - g_lo[3]) / dphi
+                d_axial -= (
+                    cos_hi * cos_hi * h_hi[3] - cos_lo * cos_lo * h_lo[3]
+                ) / dsin[k]
+
+                # Latitudinal momentum times radius. Its pressure source is written
+                # like the pressure flux, so that they cancel in a uniform pressure.
+                d_lat = (
+                    -(A[i + 1] * r_int[i + 1] * f_hi[4] - A[i] * r_int[i] * f_lo[4])
+                    * inv_V
+                )
+                d_lat -= (g_hi[4] - g_lo[4]) * dlat[k] / (dphi * dsin[k])
+                d_lat -= (cos_hi * h_hi[4] - cos_lo * h_lo[4]) / dsin[k]
+                d_lat += (cos_hi * p - cos_lo * p) / dsin[k]
+                d_lat -= rho * vlon * vlon * (cos_lo - cos_hi) / dsin[k]
+
+                U_new[j, k, i, 0] = U[j, k, i, 0] + dt * d_rho
+                U_new[j, k, i, 1] = U[j, k, i, 1] + dt * d_mom
+                U_new[j, k, i, 2] = U[j, k, i, 2] + dt * d_ener
+                U_new[j, k, i, 3] = U[j, k, i, 3] + dt * d_axial
+                U_new[j, k, i, 4] = U[j, k, i, 4] + dt * d_lat
+
+                # Reset if unphysical
+                if U_new[j, k, i, 0] < SMALL_RHO or U_new[j, k, i, 2] < SMALL_P:
+                    U_new[j, k, i, :] = U[j, k, i, :]
+
+    _set_boundary_3d(U_new, bc, gamma)
+
+
+@njit(cache=NUMBA_CACHE, nogil=True)
+def _run_hydro_3d(
+    U,
+    time,
+    t_grid,
+    n_skip,
+    bc_times,
+    bc_v,
+    bc_rho,
+    bc_T,
+    r,
+    r_int,
+    A,
+    V,
+    min_dx,
+    dphi,
+    cos_lat,
+    cos_face,
+    dsin,
+    dlat,
+    left,
+    right,
+    below,
+    above,
+    gamma,
+    cfl,
+    use_plm,
+    rk2,
+    out,
+):
+    """Advance the volume through every output time.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, with shape (nlon, nlat, nr, 5), updated in place.
+    time : float
+        Initial time, in s.
+    t_grid : ndarray
+        Output times, in s.
+    n_skip : int
+        Number of leading output times that are not stored.
+    bc_times, bc_v, bc_rho, bc_T : ndarray
+        Inner-boundary sample times, and samples in SI units with shape
+        (nlon, nlat, len(bc_times)).
+    r, r_int, A, V : ndarray
+        Cell-centre radii, interface radii, interface areas and cell volumes.
+    min_dx, dphi : float
+        Smallest radial cell width and cell width in longitude.
+    cos_lat, cos_face : ndarray
+        Cosine of the latitude of each cell centre and of each face between cells.
+    dsin, dlat : ndarray
+        Width of each cell in the sine of latitude, and in latitude, in rad.
+    left, right, below, above : ndarray
+        Index of the cell on each side of every longitude and latitude, or -1 at an
+        open side.
+    gamma, cfl : float
+        Adiabatic index and CFL number.
+    use_plm, rk2 : bool
+        PLM reconstruction and RK2 integration switches.
+    out : ndarray
+        Primitive states at each kept output time, with shape (nlat, 5, nt, nr, nlon),
+        filled in place. Pressure is replaced by temperature.
+
+    Returns
+    -------
+    float
+        Final simulation time, in s.
+    """
+    nlon = U.shape[0]
+    nlat = U.shape[1]
+    nr = U.shape[2]
+    nt = t_grid.size
+    U1 = np.empty_like(U)
+    U2 = np.empty_like(U)
+    q = np.empty_like(U)
+    slopes = np.empty((max(nr, nlon, nlat), 5))
+    flux_r = np.empty((nlon, nlat, nr + 1, 5))
+    flux_lon = np.zeros((nlat, nr, 2 * nlon, 5))
+    flux_lat = np.zeros((nlon, nr, 2 * nlat, 5))
+    shocks = np.zeros((nlon, nlat, nr), dtype=np.bool_)
+    bc = np.empty((nlon, nlat, 3))
+
+    # A direction with a single cell has no neighbours, and so sets no limit
+    inv_arc = np.zeros((nlat, nr))
+    inv_lat = np.zeros((nlat, nr))
+    for k in range(nlat):
+        for i in range(nr):
+            if V[i] > 0:
+                inv_r = 0.5 * (A[i + 1] - A[i]) / V[i]
+                if nlon > 1:
+                    inv_arc[k, i] = inv_r * dlat[k] / (dphi * dsin[k])
+                if nlat > 1:
+                    inv_lat[k, i] = inv_r / dlat[k]
+
+    t_idx = 0
+    while t_idx < nt:
+        target_time = t_grid[t_idx]
+
+        while time < target_time - 1e-5:
+            _primitives_3d(U, r, cos_lat, gamma, q)
+            dt = _get_dt_3d(q, min_dx, inv_arc, inv_lat, gamma, cfl)
+            if time + dt > target_time:
+                dt = target_time - time
+
+            # Inner boundary at the end of the step
+            t_bc = time + dt
+            n_bc = bc_times.size
+            if n_bc == 1 or t_bc <= bc_times[0]:
+                lower, upper, weight = 0, 0, 0.0
+            elif t_bc >= bc_times[n_bc - 1]:
+                lower, upper, weight = n_bc - 1, n_bc - 1, 0.0
+            else:
+                upper = np.searchsorted(bc_times, t_bc, side="right")
+                lower = upper - 1
+                weight = (t_bc - bc_times[lower]) / (bc_times[upper] - bc_times[lower])
+            for j in range(nlon):
+                for k in range(nlat):
+                    rho = bc_rho[j, k, lower] + weight * (
+                        bc_rho[j, k, upper] - bc_rho[j, k, lower]
+                    )
+                    T = bc_T[j, k, lower] + weight * (
+                        bc_T[j, k, upper] - bc_T[j, k, lower]
+                    )
+                    bc[j, k, 0] = rho
+                    bc[j, k, 1] = bc_v[j, k, lower] + weight * (
+                        bc_v[j, k, upper] - bc_v[j, k, lower]
+                    )
+                    bc[j, k, 2] = rho * K_B_SI * T / M_P_SI
+
+            _step_euler_3d(
+                U,
+                U1,
+                bc,
+                r,
+                r_int,
+                A,
+                V,
+                dphi,
+                cos_lat,
+                cos_face,
+                dsin,
+                dlat,
+                dt,
+                gamma,
+                use_plm,
+                left,
+                right,
+                below,
+                above,
+                q,
+                shocks,
+                slopes,
+                flux_r,
+                flux_lon,
+                flux_lat,
+            )
+            if rk2:
+                # Heun's method: average the state with the result of two Euler steps
+                _primitives_3d(U1, r, cos_lat, gamma, q)
+                _step_euler_3d(
+                    U1,
+                    U2,
+                    bc,
+                    r,
+                    r_int,
+                    A,
+                    V,
+                    dphi,
+                    cos_lat,
+                    cos_face,
+                    dsin,
+                    dlat,
+                    dt,
+                    gamma,
+                    use_plm,
+                    left,
+                    right,
+                    below,
+                    above,
+                    q,
+                    shocks,
+                    slopes,
+                    flux_r,
+                    flux_lon,
+                    flux_lat,
+                )
+                U[:, :, :, :] = 0.5 * (U + U2)
+                _set_boundary_3d(U, bc, gamma)
+            else:
+                U[:, :, :, :] = U1
+            time += dt
+
+        if t_idx >= n_skip:
+            row = t_idx - n_skip
+            _primitives_3d(U, r, cos_lat, gamma, q)
+            for k in range(nlat):
+                for i in range(nr):
+                    for j in range(nlon):
+                        rho = q[j, k, i, 0]
+                        out[k, 0, row, i, j] = q[j, k, i, 1]
+                        out[k, 1, row, i, j] = rho
+                        out[k, 2, row, i, j] = q[j, k, i, 2] * M_P_SI / (rho * K_B_SI)
+                        out[k, 3, row, i, j] = q[j, k, i, 3]
+                        out[k, 4, row, i, j] = q[j, k, i, 4]
+        t_idx += 1
+    return time
+
+
+class CompressibleSolver3D(CompressibleSolver):
+    """Solve the Euler equations in radius, longitude and latitude with an HLLC flux.
+
+    The grid is spherical and the frame is inertial, so the inner boundary has no
+    velocity in longitude or latitude. Angular momentum about the polar axis is
+    evolved in place of the momentum in longitude, which conserves it exactly.
+
+    The longitudes behave as in :class:`CompressibleSolver2D`. The latitudes cover a
+    limited range that stops short of the poles, with open boundaries at its south
+    and north sides.
+
+    Parameters
+    ----------
+    r_grid : ndarray
+        Radial cell centres, in m.
+    lat_edges : array_like
+        Latitudes of the faces between cells, in rad, from south to north.
+    nlon : int
+        Number of longitudes. Without ``lon`` they are equally spaced around 360
+        degrees.
+    gamma : float, optional
+        Adiabatic index.
+    cfl : float, optional
+        CFL number, applied to the sum of the signal rates of the three directions.
+        Defaults to 0.4 for PLM and 0.8 for PCM.
+    reconstruction : str, optional
+        ``'pcm'`` or ``'plm'``.
+    time_integration : str, optional
+        ``'euler'`` or ``'rk2'``.
+    lon : array_like, optional
+        Longitude of each cell centre, in rad, for a limited range of longitudes.
+    dphi : float, optional
+        Cell width in longitude, in rad. Required with ``lon``.
+    """
+
+    def __init__(
+        self,
+        r_grid,
+        lat_edges,
+        nlon,
+        gamma=1.5,
+        cfl=None,
+        reconstruction="plm",
+        time_integration="rk2",
+        lon=None,
+        dphi=None,
+    ):
+        """Initialise a hydrodynamic solver for a spherical volume.
+
+        Parameters
+        ----------
+        r_grid : ndarray
+            Radial cell centres, in m.
+        lat_edges : array_like
+            Latitudes of the faces between cells, in rad, from south to north.
+        nlon : int
+            Number of longitudes.
+        gamma : float
+            Adiabatic index.
+        cfl : float, optional
+            CFL number; selected from the reconstruction when omitted.
+        reconstruction, time_integration : str
+            Spatial reconstruction and time-integration methods.
+        lon : array_like, optional
+            Longitude of each cell centre, in rad. Defaults to equally spaced
+            longitudes around 360 degrees.
+        dphi : float, optional
+            Cell width in longitude, in rad. Required with ``lon``.
+
+        Returns
+        -------
+        None
+        """
+        super().__init__(
+            r_grid,
+            gamma=gamma,
+            cfl=cfl,
+            reconstruction=reconstruction,
+            time_integration=time_integration,
+        )
+        self.lat_edges = np.ascontiguousarray(lat_edges, dtype=float)
+        if (
+            self.lat_edges.ndim != 1
+            or self.lat_edges.size < 2
+            or np.any(np.diff(self.lat_edges) <= 0)
+            or np.abs(self.lat_edges).max() >= 0.5 * np.pi
+        ):
+            raise ValueError("lat_edges must increase and lie between the poles")
+        self.nlat = self.lat_edges.size - 1
+        self.nlon, self.lon, self.dphi, self.left, self.right = _longitude_neighbours(
+            nlon, lon, dphi
+        )
+
+        # Latitude geometry. The south and north sides are open.
+        self.cos_face = np.cos(self.lat_edges)
+        self.cos_lat = np.cos(0.5 * (self.lat_edges[1:] + self.lat_edges[:-1]))
+        self.dsin = np.diff(np.sin(self.lat_edges))
+        self.dlat = np.diff(self.lat_edges)
+        self.below = np.arange(self.nlat) - 1
+        self.above = np.arange(self.nlat) + 1
+        self.above[-1] = -1
+
+        # State array [rho, rho*vr, E, rho*r*cos(lat)*vlon, rho*r*vlat] for each column
+        self.U = np.zeros((self.nlon, self.nlat, self.nr, 5))
+
+    def solve(self, t_grid, v_bc, rho_bc, T_bc, bc_times, n_skip=0):
+        """Advance the volume through the output times.
+
+        Each column starts from its boundary state expanding at constant speed.
+
+        Parameters
+        ----------
+        t_grid : array_like
+            Output times, in s.
+        v_bc, rho_bc, T_bc : array_like
+            Inner-boundary radial velocity, density and temperature in SI units,
+            with shape (len(bc_times), nlat, nlon).
+        bc_times : array_like
+            Sample times of the boundary conditions, in s.
+        n_skip : int, optional
+            Number of leading output times that are not stored.
+
+        Returns
+        -------
+        dict
+            Output times and radii; and ``'v'``, ``'rho'``, ``'T'``, and the speeds
+            ``'vt'`` towards increasing longitude and ``'vn'`` towards the north, with
+            shape (nlat, len(t_grid) - n_skip, nr, nlon).
+        """
+        t_grid = np.ascontiguousarray(t_grid, dtype=float)
+        bc_times = np.ascontiguousarray(bc_times, dtype=float)
+        if bc_times.ndim != 1 or np.any(np.diff(bc_times) <= 0):
+            raise ValueError("bc_times must be one-dimensional and strictly increasing")
+        shape = (bc_times.size, self.nlat, self.nlon)
+        boundary = []
+        for name, value in (("v_bc", v_bc), ("rho_bc", rho_bc), ("T_bc", T_bc)):
+            value = np.asarray(value, dtype=float)
+            if value.shape != shape:
+                raise ValueError(f"{name} must have shape {shape}")
+            # One contiguous row of samples per column
+            boundary.append(np.ascontiguousarray(value.transpose(2, 1, 0)))
+
+        # Initialize state with power-law scaling of each column's boundary state
+        first = np.searchsorted(bc_times, t_grid[0], side="right") - 1
+        first = int(np.clip(first, 0, bc_times.size - 2)) if bc_times.size > 1 else 0
+        last = min(first + 1, bc_times.size - 1)
+        span = bc_times[last] - bc_times[first]
+        weight = np.clip((t_grid[0] - bc_times[first]) / span, 0, 1) if span else 0.0
+        v0, rho0, T0 = (
+            samples[:, :, first] + weight * (samples[:, :, last] - samples[:, :, first])
+            for samples in boundary
+        )
+        r_ratio = self.r[0] / self.r
+        alpha = 2 * (self.gamma - 1)
+        rho = rho0[:, :, None] * r_ratio**2
+        v = v0[:, :, None] * np.ones(self.nr)
+        p = np.maximum(
+            rho * K_B_SI * (T0[:, :, None] * r_ratio**alpha) / M_P_SI, SMALL_P
+        )
+        self.U[:] = 0.0
+        self.U[:, :, :, 0] = rho
+        self.U[:, :, :, 1] = rho * v
+        self.U[:, :, :, 2] = p / (self.gamma - 1.0) + 0.5 * rho * v**2
+        self.time = t_grid[0]
+
+        out = np.zeros((self.nlat, 5, len(t_grid) - n_skip, self.nr, self.nlon))
+        self.time = _run_hydro_3d(
+            self.U,
+            self.time,
+            t_grid,
+            n_skip,
+            bc_times,
+            *boundary,
+            self.r,
+            self.r_int,
+            self.A,
+            self.V,
+            self.min_dx,
+            self.dphi,
+            self.cos_lat,
+            self.cos_face,
+            self.dsin,
+            self.dlat,
+            self.left,
+            self.right,
+            self.below,
+            self.above,
+            self.gamma,
+            self.cfl,
+            self.reconstruction == "plm",
+            self.time_integration == "rk2",
+            out,
+        )
+        return {
+            "t": t_grid[n_skip:],
+            "r": self.r,
+            "v": out[:, 0],
+            "rho": out[:, 1],
+            "T": out[:, 2],
+            "vt": out[:, 3],
+            "vn": out[:, 4],
+            "solver_info": {
+                "reconstruction": self.reconstruction,
+                "time_integration": self.time_integration,
+            },
+        }
+
+
 def create_solver(
     r_grid, gamma=1.5, method="hllc-plm", cfl=None, verbose=False, pui=False, **kwargs
 ):
@@ -3017,6 +4016,7 @@ SURF names:
   hydro      HLLC + PLM + RK2       mhd      HLL + PLM + RK2
   hydro-pcm  HLLC + PCM + Euler     mhd-pcm  HLL + PCM + Euler
   hydro-2d   HLLC + PLM + RK2, with the longitudes solved together
+  hydro-3d   HLLC + PLM + RK2, with the longitudes and latitudes solved together
   hydro and hydro-pcm also accept the -pui suffix.
     
 create_solver() methods:
