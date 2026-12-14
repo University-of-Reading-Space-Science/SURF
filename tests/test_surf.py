@@ -612,6 +612,7 @@ def test_hydro_2d_step_conserves_mass_energy_and_angular_momentum():
         solver.left,
         solver.right,
         np.empty((nlon, nr, 4)),
+        np.zeros((nlon, nr), dtype=bool),
         np.empty((nr, 4)),
         np.empty((nlon, 4)),
         flux_r,
@@ -730,6 +731,33 @@ def test_hydro_2d_limited_longitudes_match_all_longitudes_away_from_the_sides():
         full.cmes[0].compute_arrival_at_body("EARTH")["t_transit"].to_value(u.s),
         rtol=1e-5,
     )
+
+
+def test_hydro_2d_leaves_no_noise_behind_a_cme_shock():
+    """The plasma behind a CME's shock varies smoothly from one longitude to the next.
+
+    The shock lies along the faces between longitudes. The HLLC flux through those
+    faces would let the differences between neighbouring longitudes grow there.
+    """
+    model = _model(
+        solver="hydro-2d",
+        frame="sidereal",
+        lon_start=315 * u.deg,
+        lon_stop=45 * u.deg,
+        track_cmes=False,
+    )
+    model.solve(make_cmes()[:1])
+
+    # Longitudes in order across the CME, 1.6 days after its launch
+    order = np.argsort((model.lon.value + np.pi) % (2 * np.pi) - np.pi)
+    v = model.v_grid.value[np.argmin(np.abs(model.time_out - 2 * u.day))][:, order]
+    steps = []
+    for j in range(model.nlon // 4, 3 * model.nlon // 4):
+        front = np.flatnonzero(v[:, j] > 650)[-1]
+        behind = slice(front - 10, front - 2)
+        steps.append(v[behind, j - 1] - 2 * v[behind, j] + v[behind, j + 1])
+    # Differences between neighbours of a few km/s, against tens of km/s of noise
+    assert np.sqrt(np.mean(np.square(steps)) / 6) < 8
 
 
 def _solve_plane_tracers(shape, tracers_2d):

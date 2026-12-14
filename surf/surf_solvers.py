@@ -20,6 +20,8 @@ K_B_SI = _CONSTANTS["boltzmann_constant"]
 M_P_SI = _CONSTANTS["proton_mass"]
 SMALL_RHO = _CONSTANTS["min_density"]
 SMALL_P = _CONSTANTS["min_pressure"]
+# Fractional change in pressure across a cell that marks it as within a shock
+SHOCK_JUMP = 1.0
 NUMBA_CACHE = _CONSTANTS["numba_cache"]
 AU_M = 1.496e11
 PUI_REFERENCE_RADIUS_M = AU_M
@@ -1496,7 +1498,38 @@ class CompressibleSolver:
 
 
 @njit(cache=NUMBA_CACHE)
-def _riemann_hllc_2d(rho_l, vn_l, vt_l, p_l, rho_r, vn_r, vt_r, p_r, gamma):
+def _flag_radial_shocks(q, shocks):
+    """Mark the cells of a column that lie within a strong radial shock.
+
+    A shock front that lies along the faces between neighbouring columns is unstable
+    with the HLLC flux: differences between the columns grow, and leave noise behind
+    the shock. The faces of the marked cells use the HLL flux instead.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states of the column, with radial velocity and pressure as its
+        second and third variables.
+    shocks : ndarray
+        Whether each cell lies within a shock, filled in place.
+
+    Returns
+    -------
+    None
+    """
+    nr = q.shape[0]
+    shocks[0] = False
+    shocks[nr - 1] = False
+    for i in range(1, nr - 1):
+        p_lo = q[i - 1, 2]
+        p_hi = q[i + 1, 2]
+        shocks[i] = q[i + 1, 1] < q[i - 1, 1] and abs(p_hi - p_lo) > SHOCK_JUMP * min(
+            p_lo, p_hi
+        )
+
+
+@njit(cache=NUMBA_CACHE)
+def _riemann_hllc_2d(rho_l, vn_l, vt_l, p_l, rho_r, vn_r, vt_r, p_r, gamma, contact):
     """Compute the HLLC flux through a face for states with a transverse velocity.
 
     Parameters
@@ -1507,6 +1540,9 @@ def _riemann_hllc_2d(rho_l, vn_l, vt_l, p_l, rho_r, vn_r, vt_r, p_r, gamma):
         Right density, velocities normal and transverse to the face, and pressure.
     gamma : float
         Adiabatic index.
+    contact : bool
+        Whether to resolve the contact wave. Without it this is the more diffusive HLL
+        flux, for the faces that lie along a shock.
 
     Returns
     -------
@@ -1530,6 +1566,25 @@ def _riemann_hllc_2d(rho_l, vn_l, vt_l, p_l, rho_r, vn_r, vt_r, p_r, gamma):
         # Supersonic flow in the negative direction
         mass = rho_r * vn_r
         return mass, mass * vn_r + p_r, (E_r + p_r) * vn_r, mass * vt_r
+
+    if not contact:
+        # HLL flux, written so that identical states give exactly their own flux
+        mean = 0.5 * (S_r + S_l) / (S_r - S_l)
+        spread = S_l * S_r / (S_r - S_l)
+        m_l = rho_l * vn_l
+        m_r = rho_r * vn_r
+        f_l = m_l * vn_l + p_l
+        f_r = m_r * vn_r + p_r
+        g_l = (E_l + p_l) * vn_l
+        g_r = (E_r + p_r) * vn_r
+        return (
+            0.5 * (m_l + m_r) - mean * (m_r - m_l) + spread * (rho_r - rho_l),
+            0.5 * (f_l + f_r) - mean * (f_r - f_l) + spread * (m_r - m_l),
+            0.5 * (g_l + g_r) - mean * (g_r - g_l) + spread * (E_r - E_l),
+            0.5 * (m_l * vt_l + m_r * vt_r)
+            - mean * (m_r * vt_r - m_l * vt_l)
+            + spread * (rho_r * vt_r - rho_l * vt_l),
+        )
 
     # Contact wave speed. The denominator is at most -(rho_l * c_l + rho_r * c_r), so
     # it is negative for any physical pair of states.
@@ -1638,7 +1693,16 @@ def _radial_fluxes_2d(q, nr, gamma, use_plm, slopes, fluxes):
 
     # Inner boundary
     fluxes[0, 0], fluxes[0, 1], fluxes[0, 2], fluxes[0, 3] = _riemann_hllc_2d(
-        q[0, 0], q[0, 1], q[0, 3], q[0, 2], q[0, 0], q[0, 1], q[0, 3], q[0, 2], gamma
+        q[0, 0],
+        q[0, 1],
+        q[0, 3],
+        q[0, 2],
+        q[0, 0],
+        q[0, 1],
+        q[0, 3],
+        q[0, 2],
+        gamma,
+        True,
     )
 
     # Internal interfaces
@@ -1652,7 +1716,7 @@ def _radial_fluxes_2d(q, nr, gamma, use_plm, slopes, fluxes):
         p_r = max(q[i, 2] - 0.5 * slopes[i, 2], SMALL_P)
         vt_r = q[i, 3] - 0.5 * slopes[i, 3]
         fluxes[i, 0], fluxes[i, 1], fluxes[i, 2], fluxes[i, 3] = _riemann_hllc_2d(
-            rho_l, vr_l, vt_l, p_l, rho_r, vr_r, vt_r, p_r, gamma
+            rho_l, vr_l, vt_l, p_l, rho_r, vr_r, vt_r, p_r, gamma, True
         )
 
     # Outer boundary - 2nd order extrapolation
@@ -1664,12 +1728,12 @@ def _radial_fluxes_2d(q, nr, gamma, use_plm, slopes, fluxes):
     p_f = max(q[last, 2] + weight * (q[last, 2] - q[prev, 2]), SMALL_P)
     vt_f = q[last, 3] + weight * (q[last, 3] - q[prev, 3])
     fluxes[nr, 0], fluxes[nr, 1], fluxes[nr, 2], fluxes[nr, 3] = _riemann_hllc_2d(
-        rho_f, vr_f, vt_f, p_f, rho_f, vr_f, vt_f, p_f, gamma
+        rho_f, vr_f, vt_f, p_f, rho_f, vr_f, vt_f, p_f, gamma, True
     )
 
 
 @njit(cache=NUMBA_CACHE)
-def _azimuthal_fluxes_2d(q, i, gamma, use_plm, left, right, slopes, fluxes):
+def _azimuthal_fluxes_2d(q, i, gamma, use_plm, left, right, shocks, slopes, fluxes):
     """Compute the fluxes through the longitude faces of one radial shell.
 
     Parameters
@@ -1684,6 +1748,9 @@ def _azimuthal_fluxes_2d(q, i, gamma, use_plm, left, right, slopes, fluxes):
         Whether to use PLM reconstruction.
     left, right : ndarray
         Index of the cell on each side of every longitude, or -1 at an open side.
+    shocks : ndarray
+        Whether each cell of the plane lies within a radial shock, as from
+        :func:`_flag_radial_shocks`. The faces of these cells use the HLL flux.
     slopes : ndarray
         Work array, with shape (nlon, 4).
     fluxes : ndarray
@@ -1719,17 +1786,19 @@ def _azimuthal_fluxes_2d(q, i, gamma, use_plm, left, right, slopes, fluxes):
             vr_l = q[jm, i, 1] + 0.5 * slopes[jm, 1]
             p_l = max(q[jm, i, 2] + 0.5 * slopes[jm, 2], SMALL_P)
             vt_l = q[jm, i, 3] + 0.5 * slopes[jm, 3]
+            contact = not (shocks[j, i] or shocks[jm, i])
         else:
             rho_l, vr_l, p_l, vt_l = rho_r, vr_r, p_r, vt_r
+            contact = True
         # The tangential velocity is normal to these faces
         fluxes[j, 0], fluxes[j, 3], fluxes[j, 2], fluxes[j, 1] = _riemann_hllc_2d(
-            rho_l, vt_l, vr_l, p_l, rho_r, vt_r, vr_r, p_r, gamma
+            rho_l, vt_l, vr_l, p_l, rho_r, vt_r, vr_r, p_r, gamma, contact
         )
 
         if right[j] < 0:
             k = nlon + j
             fluxes[k, 0], fluxes[k, 3], fluxes[k, 2], fluxes[k, 1] = _riemann_hllc_2d(
-                rho_r, vt_r, vr_r, p_r, rho_r, vt_r, vr_r, p_r, gamma
+                rho_r, vt_r, vr_r, p_r, rho_r, vt_r, vr_r, p_r, gamma, True
             )
 
 
@@ -1828,6 +1897,7 @@ def _step_euler_2d(
     left,
     right,
     q,
+    shocks,
     slopes_r,
     slopes_lon,
     flux_r,
@@ -1853,7 +1923,7 @@ def _step_euler_2d(
         Whether to use PLM reconstruction.
     left, right : ndarray
         Index of the cell on each side of every longitude, or -1 at an open side.
-    q, slopes_r, slopes_lon, flux_r, flux_lon : ndarray
+    q, shocks, slopes_r, slopes_lon, flux_r, flux_lon : ndarray
         Work arrays.
 
     Returns
@@ -1865,8 +1935,11 @@ def _step_euler_2d(
     _primitives_2d(U, r, gamma, q)
     for j in range(nlon):
         _radial_fluxes_2d(q[j], nr, gamma, use_plm, slopes_r, flux_r[j])
+        _flag_radial_shocks(q[j], shocks[j])
     for i in range(1, nr):
-        _azimuthal_fluxes_2d(q, i, gamma, use_plm, left, right, slopes_lon, flux_lon[i])
+        _azimuthal_fluxes_2d(
+            q, i, gamma, use_plm, left, right, shocks, slopes_lon, flux_lon[i]
+        )
 
     for j in range(nlon):
         # Face on the right of this longitude
@@ -2272,6 +2345,7 @@ def _run_hydro_2d(
     U1 = np.empty_like(U)
     U2 = np.empty_like(U)
     q = np.empty((nlon, nr, 4))
+    shocks = np.zeros((nlon, nr), dtype=np.bool_)
     slopes_r = np.empty((nr, 4))
     slopes_lon = np.empty((nlon, 4))
     flux_r = np.empty((nlon, nr + 1, 4))
@@ -2324,6 +2398,7 @@ def _run_hydro_2d(
                     left,
                     right,
                     q,
+                    shocks,
                     slopes_r,
                     slopes_lon,
                     flux_r,
@@ -2344,6 +2419,7 @@ def _run_hydro_2d(
                     left,
                     right,
                     q,
+                    shocks,
                     slopes_r,
                     slopes_lon,
                     flux_r,
@@ -2370,6 +2446,7 @@ def _run_hydro_2d(
                     left,
                     right,
                     q,
+                    shocks,
                     slopes_r,
                     slopes_lon,
                     flux_r,
