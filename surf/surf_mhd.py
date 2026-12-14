@@ -8,12 +8,12 @@ import numpy as np
 from numba import njit
 
 from surf.surf_solvers import (
-    CompressibleSolver,
     K_B_SI,
     M_P_SI,
     NUMBA_CACHE,
     SMALL_P,
     SMALL_RHO,
+    CompressibleSolver,
     _catch_up_particles_huxt_batch,
     _eval_boundary,
     _mc_limiter,
@@ -25,7 +25,7 @@ from surf.surf_solvers import (
 
 MU0 = 4e-7 * np.pi
 GM_SUN = 1.32712440018e20  # m^3 s^-2
-MHD_COMPONENTS = ('br', 'bt', 'bn')
+MHD_COMPONENTS = ("br", "bt", "bn")
 
 
 def normalize_boundary(boundary, nlon_full, nlon):
@@ -46,40 +46,44 @@ def normalize_boundary(boundary, nlon_full, nlon):
     from astropy import units as u
 
     boundary = dict(boundary or {})
-    unknown = set(boundary) - set(MHD_COMPONENTS) - {'time'}
+    unknown = set(boundary) - set(MHD_COMPONENTS) - {"time"}
     if unknown:
-        raise ValueError(f'Unknown mhd_boundary keys: {sorted(unknown)}')
+        raise ValueError(f"Unknown mhd_boundary keys: {sorted(unknown)}")
 
     result = {}
     for key, value in boundary.items():
-        unit = u.s if key == 'time' else u.T
+        unit = u.s if key == "time" else u.T
         value = np.asarray(
             value.to_value(unit) if isinstance(value, u.Quantity) else value,
             dtype=float,
         )
         if not np.all(np.isfinite(value)):
-            raise ValueError(f'mhd_boundary[{key!r}] must be finite')
+            raise ValueError(f"mhd_boundary[{key!r}] must be finite")
         result[key] = value.copy()
 
-    times = result.get('time')
+    times = result.get("time")
     if times is not None and (
-            times.ndim != 1 or len(times) < 2
-            or np.any(np.diff(times) <= 0)):
-        raise ValueError('mhd_boundary time must contain at least two increasing seconds')
+        times.ndim != 1 or len(times) < 2 or np.any(np.diff(times) <= 0)
+    ):
+        raise ValueError(
+            "mhd_boundary time must contain at least two increasing seconds"
+        )
 
     for key in MHD_COMPONENTS:
         value = result.setdefault(key, np.asarray(0.0))
-        if key == 'br' and value.ndim != 0:
-            raise ValueError('br must be scalar and time independent in strict radial MHD')
+        if key == "br" and value.ndim != 0:
+            raise ValueError(
+                "br must be scalar and time independent in strict radial MHD"
+            )
         if value.ndim == 0:
             continue
         shapes = (
-            [(nlon_full,)]
-            if times is None
-            else [(len(times),), (len(times), nlon)]
+            [(nlon_full,)] if times is None else [(len(times),), (len(times), nlon)]
         )
         if value.shape not in shapes:
-            raise ValueError(f'mhd_boundary[{key!r}] needs a scalar or shape in {shapes}')
+            raise ValueError(
+                f"mhd_boundary[{key!r}] needs a scalar or shape in {shapes}"
+            )
     return result
 
 
@@ -99,31 +103,32 @@ def boundary_for_longitude(model, i):
         Radial field, tabulated transverse boundaries, and gravity flag.
     """
     config = model.mhd_boundary
-    offset = getattr(model, '_mhd_time_offset', 0.0)
+    offset = getattr(model, "_mhd_time_offset", 0.0)
     boundary = {}
-    for key in ('bt', 'bn'):
+    for key in ("bt", "bn"):
         value = config[key]
         if value.ndim == 0:
             boundary[key] = float(value)
-        elif 'time' in config:
+        elif "time" in config:
             series = value if value.ndim == 1 else value[:, i]
-            boundary[key] = time_series_boundary(config['time'], series, offset)
+            boundary[key] = time_series_boundary(config["time"], series, offset)
         else:
             # Carrington bin centres, same convention as v_boundary. Vectors
             # are inertial RTN components; frame only changes longitude mapping.
             lons = (np.arange(len(value)) + 0.5) * 2 * np.pi / len(value)
-            lon0 = model.cr_lon_init.to_value('rad') + model.lon[i].to_value('rad')
-            omega = 2 * np.pi / model.rotation_period.to_value('s')
+            lon0 = model.cr_lon_init.to_value("rad") + model.lon[i].to_value("rad")
+            omega = 2 * np.pi / model.rotation_period.to_value("s")
             boundary[key] = periodic_boundary(lons, value, lon0, omega, offset)
     return {
-        'br': float(config['br']),
-        'boundary': boundary,
-        'gravity': model.mhd_gravity,
+        "br": float(config["br"]),
+        "boundary": boundary,
+        "gravity": model.mhd_gravity,
     }
 
 
 # Pointwise MHD kernels. States are tuples (rho, rho*vr, E, Bt, Bn) for conserved
 # variables and (rho, vr, p, Bt, Bn) for primitives.
+
 
 @njit(cache=NUMBA_CACHE)
 def _primitive_s(U0, U1, U2, U3, U4, gamma):
@@ -136,9 +141,7 @@ def _primitive_s(U0, U1, U2, U3, U4, gamma):
 @njit(cache=NUMBA_CACHE)
 def _conserved_s(q0, q1, q2, q3, q4, gamma):
     """Convert a primitive state to conserved variables."""
-    energy = (q2 / (gamma - 1)
-              + 0.5 * q0 * q1**2
-              + (q3**2 + q4**2) / (2 * MU0))
+    energy = q2 / (gamma - 1) + 0.5 * q0 * q1**2 + (q3**2 + q4**2) / (2 * MU0)
     return q0, q1 * q0, energy, q3, q4
 
 
@@ -156,7 +159,7 @@ def _fast_speed_s(q0, q2, q3, q4, gamma):
 def _flux_s(q, gamma):
     """Return the physical flux for a primitive state tuple."""
     U = _conserved_s(q[0], q[1], q[2], q[3], q[4], gamma)
-    pt = q[2] + (q[3]**2 + q[4]**2) / (2 * MU0)
+    pt = q[2] + (q[3] ** 2 + q[4] ** 2) / (2 * MU0)
     # The analytic radial background stress cancels its geometric source.
     return U[1], U[1] * q[1] + pt, (U[2] + pt) * q[1], q[1] * q[3], q[1] * q[4]
 
@@ -177,14 +180,17 @@ def _hll_flux_s(ql, qr, gamma):
     Ul = _conserved_s(ql[0], ql[1], ql[2], ql[3], ql[4], gamma)
     Ur = _conserved_s(qr[0], qr[1], qr[2], qr[3], qr[4], gamma)
     width = sr - sl
-    return ((sr * fl[0] - sl * fr[0] + sl * sr * (Ur[0] - Ul[0])) / width,
-            (sr * fl[1] - sl * fr[1] + sl * sr * (Ur[1] - Ul[1])) / width,
-            (sr * fl[2] - sl * fr[2] + sl * sr * (Ur[2] - Ul[2])) / width,
-            (sr * fl[3] - sl * fr[3] + sl * sr * (Ur[3] - Ul[3])) / width,
-            (sr * fl[4] - sl * fr[4] + sl * sr * (Ur[4] - Ul[4])) / width)
+    return (
+        (sr * fl[0] - sl * fr[0] + sl * sr * (Ur[0] - Ul[0])) / width,
+        (sr * fl[1] - sl * fr[1] + sl * sr * (Ur[1] - Ul[1])) / width,
+        (sr * fl[2] - sl * fr[2] + sl * sr * (Ur[2] - Ul[2])) / width,
+        (sr * fl[3] - sl * fr[3] + sl * sr * (Ur[3] - Ul[3])) / width,
+        (sr * fl[4] - sl * fr[4] + sl * sr * (Ur[4] - Ul[4])) / width,
+    )
 
 
 # Array forms of the kernels, for analysis and tests
+
 
 @njit(cache=NUMBA_CACHE)
 def _primitive(U, gamma):
@@ -292,11 +298,13 @@ def _hll_flux(ql, qr, br, gamma):
     """
     F = np.empty(5)
     F[0], F[1], F[2], F[3], F[4] = _hll_flux_s(
-        (ql[0], ql[1], ql[2], ql[3], ql[4]), (qr[0], qr[1], qr[2], qr[3], qr[4]), gamma)
+        (ql[0], ql[1], ql[2], ql[3], ql[4]), (qr[0], qr[1], qr[2], qr[3], qr[4]), gamma
+    )
     return F
 
 
 # Finite-volume operator and time stepping
+
 
 @njit(cache=NUMBA_CACHE)
 def _rhs_into(U, bc, r, faces, gamma, plm, gravity, result, q, slopes, fluxes):
@@ -326,7 +334,8 @@ def _rhs_into(U, bc, r, faces, gamma, plm, gravity, result, q, slopes, fluxes):
     nr = len(r)
     for i in range(nr):
         q[i, 0], q[i, 1], q[i, 2], q[i, 3], q[i, 4] = _primitive_s(
-            U[i, 0], U[i, 1], U[i, 2], U[i, 3], U[i, 4], gamma)
+            U[i, 0], U[i, 1], U[i, 2], U[i, 3], U[i, 4], gamma
+        )
     slopes[:, :] = 0.0
     if plm:
         for i in range(1, nr - 1):
@@ -337,8 +346,10 @@ def _rhs_into(U, bc, r, faces, gamma, plm, gravity, result, q, slopes, fluxes):
                 )
             # Fall back locally to PCM if reconstruction is not admissible.
             for face in (faces[i], faces[i + 1]):
-                if (q[i, 0] + slopes[i, 0] * (face - r[i]) <= SMALL_RHO
-                        or q[i, 2] + slopes[i, 2] * (face - r[i]) <= SMALL_P):
+                if (
+                    q[i, 0] + slopes[i, 0] * (face - r[i]) <= SMALL_RHO
+                    or q[i, 2] + slopes[i, 2] * (face - r[i]) <= SMALL_P
+                ):
                     slopes[i, :] = 0.0
 
     for j in range(nr + 1):
@@ -352,14 +363,23 @@ def _rhs_into(U, bc, r, faces, gamma, plm, gravity, result, q, slopes, fluxes):
         else:
             dl = faces[j] - r[j - 1]
             dr = faces[j] - r[j]
-            ql = (q[j - 1, 0] + slopes[j - 1, 0] * dl, q[j - 1, 1] + slopes[j - 1, 1] * dl,
-                  q[j - 1, 2] + slopes[j - 1, 2] * dl, q[j - 1, 3] + slopes[j - 1, 3] * dl,
-                  q[j - 1, 4] + slopes[j - 1, 4] * dl)
-            qr = (q[j, 0] + slopes[j, 0] * dr, q[j, 1] + slopes[j, 1] * dr,
-                  q[j, 2] + slopes[j, 2] * dr, q[j, 3] + slopes[j, 3] * dr,
-                  q[j, 4] + slopes[j, 4] * dr)
-        (fluxes[j, 0], fluxes[j, 1], fluxes[j, 2],
-         fluxes[j, 3], fluxes[j, 4]) = _hll_flux_s(ql, qr, gamma)
+            ql = (
+                q[j - 1, 0] + slopes[j - 1, 0] * dl,
+                q[j - 1, 1] + slopes[j - 1, 1] * dl,
+                q[j - 1, 2] + slopes[j - 1, 2] * dl,
+                q[j - 1, 3] + slopes[j - 1, 3] * dl,
+                q[j - 1, 4] + slopes[j - 1, 4] * dl,
+            )
+            qr = (
+                q[j, 0] + slopes[j, 0] * dr,
+                q[j, 1] + slopes[j, 1] * dr,
+                q[j, 2] + slopes[j, 2] * dr,
+                q[j, 3] + slopes[j, 3] * dr,
+                q[j, 4] + slopes[j, 4] * dr,
+            )
+        (fluxes[j, 0], fluxes[j, 1], fluxes[j, 2], fluxes[j, 3], fluxes[j, 4]) = (
+            _hll_flux_s(ql, qr, gamma)
+        )
 
     for i in range(nr):
         lo, hi = faces[i], faces[i + 1]
@@ -370,12 +390,11 @@ def _rhs_into(U, bc, r, faces, gamma, plm, gravity, result, q, slopes, fluxes):
             if k == 3 or k == 4:  # transverse induction: d(r F)/dr
                 result[i, k] = -(hi * fluxes[i + 1, k] - lo * fluxes[i, k]) / w1
             else:
-                result[i, k] = -(hi**2 * fluxes[i + 1, k]
-                                 - lo**2 * fluxes[i, k]) / w2
+                result[i, k] = -(hi**2 * fluxes[i + 1, k] - lo**2 * fluxes[i, k]) / w2
         inv_r = w1 / w2
         result[i, 1] += 2 * q[i, 2] * inv_r
         if gravity:
-            acceleration = -GM_SUN / r[i]**2
+            acceleration = -GM_SUN / r[i] ** 2
             result[i, 1] += U[i, 0] * acceleration
             result[i, 2] += U[i, 1] * acceleration
 
@@ -406,8 +425,19 @@ def _rhs(U, bc, r, faces, magnetic_flux, gamma, plm, gravity):
     """
     nr = len(r)
     result = np.empty((nr, 5))
-    _rhs_into(U, bc, r, faces, gamma, plm, gravity, result,
-              np.empty((nr, 5)), np.empty((nr, 5)), np.empty((nr + 1, 5)))
+    _rhs_into(
+        U,
+        bc,
+        r,
+        faces,
+        gamma,
+        plm,
+        gravity,
+        result,
+        np.empty((nr, 5)),
+        np.empty((nr, 5)),
+        np.empty((nr + 1, 5)),
+    )
     return result
 
 
@@ -433,7 +463,10 @@ def _admissible(U, gamma):
                 return False
         if U[i, 0] <= SMALL_RHO:
             return False
-        if _primitive_s(U[i, 0], U[i, 1], U[i, 2], U[i, 3], U[i, 4], gamma)[2] <= SMALL_P:
+        if (
+            _primitive_s(U[i, 0], U[i, 1], U[i, 2], U[i, 3], U[i, 4], gamma)[2]
+            <= SMALL_P
+        ):
             return False
     return True
 
@@ -465,8 +498,22 @@ def _mhd_dt(U, br, dx, gamma, cfl):
 
 
 @njit(cache=NUMBA_CACHE)
-def _mhd_boundary(t, bc_times, bc_v, bc_rho, bc_T, bt_mode, bt_x, bt_y, bt_par,
-                  bn_mode, bn_x, bn_y, bn_par, q):
+def _mhd_boundary(
+    t,
+    bc_times,
+    bc_v,
+    bc_rho,
+    bc_T,
+    bt_mode,
+    bt_x,
+    bt_y,
+    bt_par,
+    bn_mode,
+    bn_x,
+    bn_y,
+    bn_par,
+    q,
+):
     """Fill the primitive inner-boundary state at a model time.
 
     Parameters
@@ -490,7 +537,7 @@ def _mhd_boundary(t, bc_times, bc_v, bc_rho, bc_T, bt_mode, bt_x, bt_y, bt_par,
     bt = _eval_boundary(bt_mode, bt_x, bt_y, bt_par, t)
     bn = _eval_boundary(bn_mode, bn_x, bn_y, bn_par, t)
     if not (np.isfinite(bt) and np.isfinite(bn)):
-        raise ValueError('MHD boundary values must be finite')
+        raise ValueError("MHD boundary values must be finite")
     q[0] = rho
     q[1] = vr
     q[2] = rho * K_B_SI * temperature / M_P_SI
@@ -498,18 +545,61 @@ def _mhd_boundary(t, bc_times, bc_v, bc_rho, bc_T, bt_mode, bt_x, bt_y, bt_par,
     q[4] = bn
     for k in range(5):
         if not np.isfinite(q[k]):
-            raise ValueError('MHD inflow density and temperature must be positive and finite')
+            raise ValueError(
+                "MHD inflow density and temperature must be positive and finite"
+            )
     if q[0] <= SMALL_RHO or q[2] <= SMALL_P:
-        raise ValueError('MHD inflow density and temperature must be positive and finite')
+        raise ValueError(
+            "MHD inflow density and temperature must be positive and finite"
+        )
 
 
 @njit(cache=NUMBA_CACHE, nogil=True)
-def _run_mhd(U, time, t_grid, bc_times, bc_v, bc_rho, bc_T,
-             bt_mode, bt_x, bt_y, bt_par, bn_mode, bn_x, bn_y, bn_par,
-             r, faces, dx, min_dx, magnetic_flux, br_cells, gamma, cfl, plm_default, rk2,
-             gravity, p_r, p_v, p_active, p_injected, p_inj_times, p_rel_times,
-             p_behaviors, p_positive_time, p_step_times, v_out, rho_out, T_out, b_out,
-             rec_r, rec_v, rec_t, rec_on):
+def _run_mhd(
+    U,
+    time,
+    t_grid,
+    bc_times,
+    bc_v,
+    bc_rho,
+    bc_T,
+    bt_mode,
+    bt_x,
+    bt_y,
+    bt_par,
+    bn_mode,
+    bn_x,
+    bn_y,
+    bn_par,
+    r,
+    faces,
+    dx,
+    min_dx,
+    magnetic_flux,
+    br_cells,
+    gamma,
+    cfl,
+    plm_default,
+    rk2,
+    gravity,
+    p_r,
+    p_v,
+    p_active,
+    p_injected,
+    p_inj_times,
+    p_rel_times,
+    p_behaviors,
+    p_positive_time,
+    p_step_times,
+    v_out,
+    rho_out,
+    T_out,
+    b_out,
+    rec_r,
+    rec_v,
+    rec_t,
+    rec_on,
+):
     """Advance the MHD solution through every output time.
 
     Each step is limited by the CFL condition, including the changing inflow. Steps that
@@ -558,7 +648,7 @@ def _run_mhd(U, time, t_grid, bc_times, bc_v, bc_rho, bc_T,
     """
     nr = r.size
     nt = t_grid.size
-    face_br = magnetic_flux / faces[:-1]**2
+    face_br = magnetic_flux / faces[:-1] ** 2
     k1 = np.empty_like(U)
     stage = np.empty_like(U)
     result = np.empty_like(U)
@@ -569,13 +659,29 @@ def _run_mhd(U, time, t_grid, bc_times, bc_v, bc_rho, bc_T,
     bc1 = np.empty(5)
     rejected = 0
 
-    p_step_idx = np.searchsorted(p_step_times, time, side='right')
+    p_step_idx = np.searchsorted(p_step_times, time, side="right")
     previous_particle_time = time
 
     t_idx = 0
     if abs(t_grid[0] - time) < 1e-5:
-        _mhd_snapshot(U, gamma, br_cells, time, 0, v_out, rho_out, T_out, b_out,
-                      p_r, p_v, p_active, rec_r, rec_v, rec_t, rec_on)
+        _mhd_snapshot(
+            U,
+            gamma,
+            br_cells,
+            time,
+            0,
+            v_out,
+            rho_out,
+            T_out,
+            b_out,
+            p_r,
+            p_v,
+            p_active,
+            rec_r,
+            rec_v,
+            rec_t,
+            rec_on,
+        )
         t_idx = 1
 
     while t_idx < nt:
@@ -588,10 +694,38 @@ def _run_mhd(U, time, t_grid, bc_times, bc_v, bc_rho, bc_T,
             plm = plm_default
             accepted = False
             for attempt in range(24):
-                _mhd_boundary(time, bc_times, bc_v, bc_rho, bc_T, bt_mode, bt_x, bt_y, bt_par,
-                              bn_mode, bn_x, bn_y, bn_par, bc0)
-                _mhd_boundary(time + dt, bc_times, bc_v, bc_rho, bc_T, bt_mode, bt_x, bt_y,
-                              bt_par, bn_mode, bn_x, bn_y, bn_par, bc1)
+                _mhd_boundary(
+                    time,
+                    bc_times,
+                    bc_v,
+                    bc_rho,
+                    bc_T,
+                    bt_mode,
+                    bt_x,
+                    bt_y,
+                    bt_par,
+                    bn_mode,
+                    bn_x,
+                    bn_y,
+                    bn_par,
+                    bc0,
+                )
+                _mhd_boundary(
+                    time + dt,
+                    bc_times,
+                    bc_v,
+                    bc_rho,
+                    bc_T,
+                    bt_mode,
+                    bt_x,
+                    bt_y,
+                    bt_par,
+                    bn_mode,
+                    bn_x,
+                    bn_y,
+                    bn_par,
+                    bc1,
+                )
                 speed = max(
                     abs(bc0[1]) + _fast_speed_s(bc0[0], bc0[2], bc0[3], bc0[4], gamma),
                     abs(bc1[1]) + _fast_speed_s(bc1[0], bc1[2], bc1[3], bc1[4], gamma),
@@ -606,16 +740,29 @@ def _run_mhd(U, time, t_grid, bc_times, bc_v, bc_rho, bc_T,
                         stage[i, k] = U[i, k] + dt * k1[i, k]
                 if _admissible(stage, gamma):
                     if rk2:
-                        _rhs_into(stage, bc1, r, faces, gamma, plm, gravity, k1, q, slopes,
-                                  fluxes)
+                        _rhs_into(
+                            stage,
+                            bc1,
+                            r,
+                            faces,
+                            gamma,
+                            plm,
+                            gravity,
+                            k1,
+                            q,
+                            slopes,
+                            fluxes,
+                        )
                         for i in range(nr):
                             for k in range(5):
-                                result[i, k] = 0.5 * (U[i, k] + stage[i, k] + dt * k1[i, k])
+                                result[i, k] = 0.5 * (
+                                    U[i, k] + stage[i, k] + dt * k1[i, k]
+                                )
                     else:
                         result[:, :] = stage
                     if _admissible(result, gamma):
                         if time + dt == time:
-                            raise RuntimeError('MHD timestep underflow')
+                            raise RuntimeError("MHD timestep underflow")
                         U[:, :] = result
                         time += dt
                         rejected += attempt
@@ -624,25 +771,73 @@ def _run_mhd(U, time, t_grid, bc_times, bc_v, bc_rho, bc_T,
                 dt *= 0.5
                 plm = False
             if not accepted:
-                raise RuntimeError('MHD could not find a positive finite update after 24 retries')
+                raise RuntimeError(
+                    "MHD could not find a positive finite update after 24 retries"
+                )
 
-            if (p_r.size
-                    and p_step_idx < p_step_times.size
-                    and p_step_times[p_step_idx] <= time + 1e-7 * max(1.0, abs(time))):
+            if (
+                p_r.size
+                and p_step_idx < p_step_times.size
+                and p_step_times[p_step_idx] <= time + 1e-7 * max(1.0, abs(time))
+            ):
                 p_step_idx, previous_particle_time = _catch_up_particles_huxt_batch(
-                    p_r, p_v, p_active, p_injected, p_inj_times, p_rel_times,
-                    p_behaviors, p_positive_time, U, r, p_step_times,
-                    p_step_idx, previous_particle_time, time)
+                    p_r,
+                    p_v,
+                    p_active,
+                    p_injected,
+                    p_inj_times,
+                    p_rel_times,
+                    p_behaviors,
+                    p_positive_time,
+                    U,
+                    r,
+                    p_step_times,
+                    p_step_idx,
+                    previous_particle_time,
+                    time,
+                )
 
-        _mhd_snapshot(U, gamma, br_cells, time, t_idx, v_out, rho_out, T_out, b_out,
-                      p_r, p_v, p_active, rec_r, rec_v, rec_t, rec_on)
+        _mhd_snapshot(
+            U,
+            gamma,
+            br_cells,
+            time,
+            t_idx,
+            v_out,
+            rho_out,
+            T_out,
+            b_out,
+            p_r,
+            p_v,
+            p_active,
+            rec_r,
+            rec_v,
+            rec_t,
+            rec_on,
+        )
         t_idx += 1
     return time, rejected
 
 
 @njit(cache=NUMBA_CACHE)
-def _mhd_snapshot(U, gamma, br_cells, time, t_idx, v_out, rho_out, T_out, b_out,
-                  p_r, p_v, p_active, rec_r, rec_v, rec_t, rec_on):
+def _mhd_snapshot(
+    U,
+    gamma,
+    br_cells,
+    time,
+    t_idx,
+    v_out,
+    rho_out,
+    T_out,
+    b_out,
+    p_r,
+    p_v,
+    p_active,
+    rec_r,
+    rec_v,
+    rec_t,
+    rec_on,
+):
     """Store the plasma and magnetic fields and the active tracers at an output time.
 
     Parameters
@@ -686,9 +881,19 @@ class MHDSolver(CompressibleSolver):
     only the transverse magnetic components ``bt`` and ``bn``.
     """
 
-    def __init__(self, r_grid, gamma=1.5, cfl=None, reconstruction='plm',
-                 time_integration='rk2', verbose=False, pui=False, br=0.0,
-                 boundary=None, gravity=False):
+    def __init__(
+        self,
+        r_grid,
+        gamma=1.5,
+        cfl=None,
+        reconstruction="plm",
+        time_integration="rk2",
+        verbose=False,
+        pui=False,
+        br=0.0,
+        boundary=None,
+        gravity=False,
+    ):
         """Initialise a radial ideal-MHD solver.
 
         Parameters
@@ -718,37 +923,63 @@ class MHDSolver(CompressibleSolver):
         None
         """
         r_grid = np.asarray(r_grid, dtype=float)
-        if (r_grid.ndim != 1 or len(r_grid) < 3 or
-                not np.all(np.isfinite(r_grid)) or np.any(np.diff(r_grid) <= 0) or
-                r_grid[0] - 0.5 * (r_grid[1] - r_grid[0]) <= 0):
-            raise ValueError('MHD requires at least 3 increasing positive shell centres')
+        if (
+            r_grid.ndim != 1
+            or len(r_grid) < 3
+            or not np.all(np.isfinite(r_grid))
+            or np.any(np.diff(r_grid) <= 0)
+            or r_grid[0] - 0.5 * (r_grid[1] - r_grid[0]) <= 0
+        ):
+            raise ValueError(
+                "MHD requires at least 3 increasing positive shell centres"
+            )
         if not np.isfinite(gamma) or gamma <= 1:
-            raise ValueError('MHD gamma must exceed 1')
-        if (reconstruction not in ('plm', 'pcm')
-                or time_integration not in ('rk2', 'euler')):
-            raise ValueError('MHD supports pcm/plm reconstruction and euler/rk2 integration')
+            raise ValueError("MHD gamma must exceed 1")
+        if reconstruction not in ("plm", "pcm") or time_integration not in (
+            "rk2",
+            "euler",
+        ):
+            raise ValueError(
+                "MHD supports pcm/plm reconstruction and euler/rk2 integration"
+            )
         if cfl is None:
             cfl = 0.35
         if not np.isfinite(cfl) or not 0 < cfl <= 0.5:
-            raise ValueError('MHD CFL must be in (0, 0.5]')
+            raise ValueError("MHD CFL must be in (0, 0.5]")
         if pui:
-            raise ValueError('The empirical hydro PUI source is not an MHD pickup-ion model')
+            raise ValueError(
+                "The empirical hydro PUI source is not an MHD pickup-ion model"
+            )
         if np.ndim(br) != 0 or not np.isfinite(br):
-            raise ValueError('br must be a finite scalar: r^2 Br is fixed in space and time')
-        super().__init__(r_grid, gamma, cfl, reconstruction=reconstruction,
-                         time_integration=time_integration, verbose=verbose)
-        self.magnetic_flux = float(br) * self.r[0]**2
+            raise ValueError(
+                "br must be a finite scalar: r^2 Br is fixed in space and time"
+            )
+        super().__init__(
+            r_grid,
+            gamma,
+            cfl,
+            reconstruction=reconstruction,
+            time_integration=time_integration,
+            verbose=verbose,
+        )
+        self.magnetic_flux = float(br) * self.r[0] ** 2
         self.br = self.magnetic_flux / self.r**2
         self.gravity = bool(gravity)
         boundary = dict(boundary or {})
-        if set(boundary)-{'bt', 'bn'}:
-            raise ValueError('MHD boundary keys must be bt and bn; specify br separately')
+        if set(boundary) - {"bt", "bn"}:
+            raise ValueError(
+                "MHD boundary keys must be bt and bn; specify br separately"
+            )
         self.boundary = {}
-        for key in ('bt', 'bn'):
+        for key in ("bt", "bn"):
             value = boundary.get(key, 0.0)
             if callable(value):
-                raise TypeError('MHD boundary values must be numbers or tabulated boundaries')
-            self.boundary[key] = value if isinstance(value, tuple) else constant_boundary(value)
+                raise TypeError(
+                    "MHD boundary values must be numbers or tabulated boundaries"
+                )
+            self.boundary[key] = (
+                value if isinstance(value, tuple) else constant_boundary(value)
+            )
         self.U = np.zeros((self.nr, 5))
 
     def _set_initial_conditions(self, rho, v, T):
@@ -767,18 +998,23 @@ class MHDSolver(CompressibleSolver):
         q = np.zeros((self.nr, 5))
         q[:, 0], q[:, 1] = rho, v
         q[:, 2] = np.asarray(rho) * K_B_SI * np.asarray(T) / M_P_SI
-        for k, key in ((3, 'bt'), (4, 'bn')):
+        for k, key in ((3, "bt"), (4, "bn")):
             b = _eval_boundary(*self.boundary[key], self._initial_time)
             if not np.isfinite(b):
-                raise ValueError('MHD boundary values must be finite')
+                raise ValueError("MHD boundary values must be finite")
             profile = self._mhd_init.get(key, b * self.r[0] / self.r)
             profile = np.asarray(profile, dtype=float)
             if profile.shape != (self.nr,):
-                raise ValueError(f'mhd_init[{key!r}] must have shape ({self.nr},)')
+                raise ValueError(f"mhd_init[{key!r}] must have shape ({self.nr},)")
             q[:, k] = profile
-        if (not np.all(np.isfinite(q)) or np.any(q[:, 0] <= SMALL_RHO)
-                or np.any(q[:, 2] <= SMALL_P)):
-            raise ValueError('Initial MHD density and pressure must be positive and finite')
+        if (
+            not np.all(np.isfinite(q))
+            or np.any(q[:, 0] <= SMALL_RHO)
+            or np.any(q[:, 2] <= SMALL_P)
+        ):
+            raise ValueError(
+                "Initial MHD density and pressure must be positive and finite"
+            )
         for i in range(self.nr):
             self.U[i] = _conserved(q[i], self.gamma)
 
@@ -804,11 +1040,30 @@ class MHDSolver(CompressibleSolver):
         v_out, rho_out, T_out = outputs[:3]
         self._b_out = np.zeros((len(t_grid), self.nr, 3))
         self.time, self.rejected_steps = _run_mhd(
-            self.U, self.time, t_grid, *boundary, *self.boundary['bt'], *self.boundary['bn'],
-            self.r, self.r_int, self.dx, self.min_dx, self.magnetic_flux, self.br,
-            self.gamma, self.cfl, self.reconstruction == 'plm',
-            self.time_integration == 'rk2', self.gravity, *particles,
-            v_out, rho_out, T_out, self._b_out, *outputs[3:])
+            self.U,
+            self.time,
+            t_grid,
+            *boundary,
+            *self.boundary["bt"],
+            *self.boundary["bn"],
+            self.r,
+            self.r_int,
+            self.dx,
+            self.min_dx,
+            self.magnetic_flux,
+            self.br,
+            self.gamma,
+            self.cfl,
+            self.reconstruction == "plm",
+            self.time_integration == "rk2",
+            self.gravity,
+            *particles,
+            v_out,
+            rho_out,
+            T_out,
+            self._b_out,
+            *outputs[3:],
+        )
 
     def solve(self, t_grid, v_bc, rho_bc, T_bc, *, mhd_init=None, **kwargs):
         """Run the MHD solver over an output-time grid.
@@ -832,30 +1087,32 @@ class MHDSolver(CompressibleSolver):
             Plasma, magnetic-field, solver, and optional particle results.
         """
         t_grid = np.asarray(t_grid, dtype=float)
-        if (t_grid.ndim != 1 or not len(t_grid)
-                or not np.all(np.isfinite(t_grid))
-                or np.any(np.diff(t_grid) <= 0)):
-            raise ValueError('MHD output times must be finite and strictly increasing')
+        if (
+            t_grid.ndim != 1
+            or not len(t_grid)
+            or not np.all(np.isfinite(t_grid))
+            or np.any(np.diff(t_grid) <= 0)
+        ):
+            raise ValueError("MHD output times must be finite and strictly increasing")
         self._initial_time = t_grid[0]
         self._mhd_init = dict(mhd_init or {})
-        if set(self._mhd_init)-{'bt', 'bn'}:
-            raise ValueError('mhd_init keys must be bt and bn')
+        if set(self._mhd_init) - {"bt", "bn"}:
+            raise ValueError("mhd_init keys must be bt and bn")
         supplied = [
-            kwargs.get(key) is not None
-            for key in ('v_init', 'rho_init', 'T_init')
+            kwargs.get(key) is not None for key in ("v_init", "rho_init", "T_init")
         ]
         if any(supplied) and not all(supplied):
-            raise ValueError('Provide all of v_init, rho_init and T_init for a restart')
+            raise ValueError("Provide all of v_init, rho_init and T_init for a restart")
         if all(supplied):
-            for key in ('v_init', 'rho_init', 'T_init'):
+            for key in ("v_init", "rho_init", "T_init"):
                 if np.shape(kwargs[key]) != (self.nr,):
-                    raise ValueError(f'{key} must have shape ({self.nr},)')
+                    raise ValueError(f"{key} must have shape ({self.nr},)")
         result = super().solve(t_grid, v_bc, rho_bc, T_bc, **kwargs)
         for i, key in enumerate(MHD_COMPONENTS):
             result[key] = self._b_out[:, :, i]
-        result['solver_info'].update(
-            physics='ideal-mhd',
-            riemann='hll',
+        result["solver_info"].update(
+            physics="ideal-mhd",
+            riemann="hll",
             gravity=self.gravity,
             rejected_steps=self.rejected_steps,
         )
