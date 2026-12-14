@@ -170,6 +170,14 @@ def gold_hoyle_boundary(cme_params, times, lon_corners, lon_centres):
     the plane is given by a flux function, which keeps its divergence at zero. Bn holds
     the rest.
 
+    For the ropes that are to be in balance with the plasma of their CME, the drop in gas
+    pressure that balances them is returned. The total pressure at the edge of a rope
+    is then that of its CME without the rope, and inside the rope the gas pressure
+    gradient, the magnetic pressure gradient and the tension of the poloidal field in
+    the plane are in balance. A rope whose axis points north is force free, and needs
+    the same drop throughout. The field of a rope whose axis lies in the plane is along
+    n, with no tension, and needs a drop of its magnetic pressure.
+
     Parameters
     ----------
     cme_params : ndarray
@@ -186,9 +194,13 @@ def gold_hoyle_boundary(cme_params, times, lon_corners, lon_centres):
         Flux function at the corners, in T m, with shape (len(times), len(lon_corners)).
     bn : ndarray
         Bn at the cell centres, in T, with shape (len(times), len(lon_centres)).
+    pressure : ndarray
+        Drop in gas pressure that balances the ropes, at the cell centres, in Pa, with
+        the shape of ``bn``.
     """
     psi = np.zeros((len(times), len(lon_corners)))
     bn = np.zeros((len(times), len(lon_centres)))
+    pressure = np.zeros((len(times), len(lon_centres)))
     for cme in np.atleast_2d(cme_params):
         b0, tilt, handedness, twist = cme[15], cme[16], cme[17], cme[18]
         if b0 == 0:
@@ -232,7 +244,15 @@ def gold_hoyle_boundary(cme_params, times, lon_corners, lon_centres):
         profile = b0 / (1 + twist**2 * np.minimum(rho2, 1.0))
         field = profile * (np.sin(tilt) - handedness * np.cos(tilt) * twist * radial)
         bn += np.where(inside, field, 0.0)
-    return psi, bn
+        if cme[19]:
+            plane2 = (np.sin(tilt) * profile * twist) ** 2 * np.minimum(rho2, 1.0)
+            # Tension of the poloidal field, integrated from the point to the edge
+            tension = (np.sin(tilt) * b0) ** 2 * (
+                1 / (1 + twist**2 * np.minimum(rho2, 1.0)) - 1 / (1 + twist**2)
+            )
+            drop = (field**2 + plane2 - tension) / (2 * MU0)
+            pressure += np.where(inside, drop, 0.0)
+    return psi, bn, pressure
 
 
 # Pointwise MHD kernels. States are tuples (rho, rho*vr, E, Bt, Bn) for conserved

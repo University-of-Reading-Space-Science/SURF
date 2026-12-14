@@ -731,7 +731,7 @@ def test_gold_hoyle_boundary_gives_the_rope_inside_the_cone_only():
     )
     times = np.array([-1000.0, middle, 2 * middle + 1000.0])
     lon = np.linspace(-0.6, 0.6, 241)
-    psi, bn = gold_hoyle_boundary(params, times, lon, lon)
+    psi, bn, _ = gold_hoyle_boundary(params, times, lon, lon)
 
     # Nothing before or after the CME, or outside its cone
     assert not psi[[0, 2]].any() and not bn[[0, 2]].any()
@@ -818,7 +818,7 @@ def test_surf_mhd_2d_flux_rope_rotates_the_field_as_its_tilt_and_handedness_say(
         width=60 * u.deg,
         v=900 * u.km / u.s,
         thickness=5 * u.solRad,
-        flux_rope_field=600 * u.nT,
+        flux_rope_field=200 * u.nT,
         flux_rope_tilt=tilt * u.deg,
         flux_rope_handedness=handedness,
     )
@@ -853,7 +853,8 @@ def test_surf_mhd_2d_flux_rope_rotates_the_field_as_its_tilt_and_handedness_say(
     # The flux rope is saved with the CME
     model._data_dir_ = str(tmp_path)  # keep the test output out of the user data folder
     _, (loaded,) = s.load_SURF_run(model.save(tag="rope"))
-    assert loaded.flux_rope_field == 600 * u.nT
+    assert loaded.flux_rope_field == 200 * u.nT
+    assert loaded.flux_rope_balance
     assert loaded.flux_rope_tilt == tilt * u.deg
     assert loaded.flux_rope_handedness == handedness
 
@@ -869,3 +870,82 @@ def test_flux_ropes_need_the_2d_mhd_solver_and_sensible_parameters():
         s.ConeCME(flux_rope_field=500 * u.nT, flux_rope_handedness=0)
     with pytest.raises(ValueError, match="twist"):
         s.ConeCME(flux_rope_field=500 * u.nT, flux_rope_twist=-1)
+
+
+def test_gold_hoyle_boundary_balances_a_force_free_rope_with_a_uniform_pressure_drop():
+    cmes = []
+    for tilt in (90, 0):
+        cme = s.ConeCME(
+            t_launch=0 * u.s,
+            width=60 * u.deg,
+            flux_rope_field=300 * u.nT,
+            flux_rope_tilt=tilt * u.deg,
+            flux_rope_twist=1.5,
+        )
+        cme.longitude_surf = 0 * u.rad
+        cmes.append(cme.parameter_array(None))
+    radius = cmes[0][6] * 1e3
+    middle = (radius + cmes[0][7] * 1e3 / 2) / (
+        (2 * radius + cmes[0][7] * 1e3) / cmes[0][11]
+    )
+    lon = np.linspace(-0.4, 0.4, 161)
+    inside = np.abs(lon) < np.deg2rad(28)
+    times = np.array([middle])
+
+    # A rope with its axis to the north is force free: the same drop everywhere
+    _, _, drop = gold_hoyle_boundary(np.array([cmes[0]]), times, lon, lon)
+    np.testing.assert_allclose(drop[0, inside], 300e-9**2 / (2 * MU0 * (1 + 1.5**2)))
+    # The field of a rope along the equator is along n here, with no tension
+    _, bn, drop = gold_hoyle_boundary(np.array([cmes[1]]), times, lon, lon)
+    np.testing.assert_allclose(drop, bn**2 / (2 * MU0), rtol=1e-12)
+    # A rope that is not to be balanced needs no drop
+    unbalanced = cmes[0].copy()
+    unbalanced[19] = False
+    assert not gold_hoyle_boundary(np.array([unbalanced]), times, lon, lon)[2].any()
+
+
+def test_surf_mhd_2d_balanced_flux_rope_changes_the_cme_less():
+    """Balance removes the extra pressure of the rope at the boundary.
+
+    The rope still differs from gas of the same pressure as it is squeezed or expands,
+    so the CME arrives earlier than one without a rope, but by less.
+    """
+
+    def arrival(**rope):
+        cme = s.ConeCME(
+            t_launch=0.1 * u.day,
+            longitude=0 * u.deg,
+            latitude=0 * u.deg,
+            width=60 * u.deg,
+            v=900 * u.km / u.s,
+            thickness=5 * u.solRad,
+            **rope,
+        )
+        model = make_plane_model(
+            r_max=240 * u.solRad,
+            simtime=3 * u.day,
+            dt_scale=4,
+            mhd_boundary={"br": 1 * u.nT},
+            lon_start=300 * u.deg,
+            lon_stop=60 * u.deg,
+            track_cmes=False,
+        )
+        model.solve([cme])
+        # When the speed on the axis of the CME, at 1 AU, first rises by 50 km/s
+        axis = np.argmin(np.abs(model.lon - model.cmes[0].longitude_surf))
+        ring = np.argmin(np.abs(model.r - 215 * u.solRad))
+        speed = model.v_grid.to_value(u.km / u.s)[:, ring, axis]
+        return model.time_out[np.flatnonzero(speed > speed[0] + 50)[0]]
+
+    plain = arrival()
+    rope = {"flux_rope_field": 230 * u.nT, "flux_rope_tilt": 90 * u.deg}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        balanced = arrival(**rope)
+    pushed = arrival(flux_rope_balance=False, **rope)
+    assert pushed < balanced < plain
+    assert plain - balanced < 0.75 * (plain - pushed)
+
+    # A rope too strong to balance is reported
+    with pytest.warns(UserWarning, match="pressure balance"):
+        arrival(flux_rope_field=800 * u.nT)

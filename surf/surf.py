@@ -376,6 +376,7 @@ class ConeCME:
         flux_rope_tilt=0.0 * u.deg,
         flux_rope_handedness=1,
         flux_rope_twist=1.5,
+        flux_rope_balance=True,
     ):
         """
         Set up a Cone CME with specified parameters.
@@ -407,6 +408,13 @@ class ConeCME:
             flux_rope_handedness: +1 for a right-handed flux rope, -1 for a left-handed one.
             flux_rope_twist: Twist of the flux rope, as the ratio of its poloidal to its
                              axial field at its edge.
+            flux_rope_balance: If True (default), the temperature of the CME plasma inside
+                               the flux rope is lowered so that the rope is in force
+                               balance, with the total pressure at its edge that of the
+                               CME without the rope. The rope then does not change how the
+                               CME is driven. A rope that needs the gas pressure to drop by
+                               more than 90% cannot be fully balanced, and the solver
+                               warns.
         Returns:
             None
         """
@@ -444,6 +452,7 @@ class ConeCME:
         if not (np.isfinite(flux_rope_twist) and flux_rope_twist > 0):
             raise ValueError("flux_rope_twist must be positive")
         self.flux_rope_twist = float(flux_rope_twist)
+        self.flux_rope_balance = bool(flux_rope_balance)
         if not np.isfinite(self.flux_rope_field.value):
             raise ValueError("flux_rope_field must be finite")
 
@@ -499,6 +508,7 @@ class ConeCME:
             self.flux_rope_tilt.to_value(u.rad),
             self.flux_rope_handedness,
             self.flux_rope_twist,
+            self.flux_rope_balance,
         ]
         return cme_parameters
 
@@ -2359,7 +2369,7 @@ class SURF:
             lon = np.atleast_1d(self.lon.to_value(u.rad))
             half = 0.5 * self.dlon.to_value(u.rad)
             params = np.array([cme.parameter_array(self) for cme in self.cmes])
-            psi, bn = gold_hoyle_boundary(
+            psi, bn, pressure = gold_hoyle_boundary(
                 params,
                 self.model_time.to_value(u.s),
                 np.concatenate([lon - half, lon + half]),
@@ -2367,16 +2377,20 @@ class SURF:
             )
             options["rope_flux"] = psi
             options["bn"] = options["bn"] + bn
+            options["temperature"] = self._balance_flux_ropes(pressure, params)
 
         # The inner boundary sets every variable, which needs the wind to outrun the fast
         # wave there
         constants = surf_constants()
         rho = self.input_rho_ts.to_value(rho_unit)
         v = self.input_v_ts.to_value(u.m / u.s)
+        temperature = options.get("temperature")
+        if temperature is None:
+            temperature = self.input_temp_ts.to_value(u.K)
         sound2 = (
             self.gamma
             * constants["boltzmann_constant"]
-            * self.input_temp_ts.to_value(u.K)
+            * temperature
             / constants["proton_mass"]
         )
         radial = options["br"]
@@ -2407,6 +2421,47 @@ class SURF:
                 stacklevel=3,
             )
         return options
+
+    def _balance_flux_ropes(self, pressure, params):
+        """
+        Lower the temperature of the CME plasma inside flux ropes, so that they are in force
+        balance, with the total pressure at their edges that of the CMEs without them. The
+        gas pressure is kept to at least a tenth of its value, and a warning is given where
+        that leaves a rope out of balance.
+        Args:
+            pressure: Drop in gas pressure that balances the ropes, at each model time and
+                      longitude, in Pa.
+            params: Parameters of the CMEs, from ConeCME.parameter_array.
+        Returns:
+            The inner-boundary temperature at each model time and longitude, in K, or None if
+            no rope is to be balanced.
+        """
+        if not np.any(pressure):
+            return None
+        constants = surf_constants()
+        temperature = self.input_temp_ts.to_value(u.K)
+        gas = (
+            self.input_rho_ts.to_value(rho_unit)
+            * constants["boltzmann_constant"]
+            * temperature
+            / constants["proton_mass"]
+        )
+        floor = 0.1
+        ratio = pressure / gas
+        balanced = temperature * np.maximum(1 - ratio, floor)
+        worst = ratio.max()
+        if worst > 1 - floor:
+            # The magnetic pressure grows as the square of the field
+            strongest = max(abs(cme[15]) for cme in params if cme[19]) * 1e9
+            limit = strongest * np.sqrt((1 - floor) / worst)
+            warnings.warn(
+                f"Balancing a flux rope needs up to {worst:.1f} times the plasma pressure of its "
+                "CME, so the rope cannot be held in pressure balance and will drive the CME. "
+                "For balance, keep flux_rope_field below about "
+                f"{limit:.0f} nT, or raise cme_density or cme_temperature.",
+                stacklevel=4,
+            )
+        return balanced
 
     def _process_plane_compressible(self, n_cme, n_hcs_max, streak_times):
         """
@@ -2445,11 +2500,16 @@ class SURF:
         if getattr(self, "_vt_init", None) is not None:
             initial["vt_init_kms"] = self._vt_init
         extra_output = {}
+        # The flux ropes of the MHD solver can lower the boundary temperature
+        mhd_options = self._plane_mhd_options() if self.mhd else None
+        temperature = self.input_temp_ts.value
+        if mhd_options is not None and mhd_options.get("temperature") is not None:
+            temperature = mhd_options["temperature"]
 
         v, rho, temp, vt, particle_data = solve_plane_compressible(
             v_bc_kms=self.input_v_ts.value,
             rho_bc_kgm3=self.input_rho_ts.value,
-            T_bc_K=self.input_temp_ts.value,
+            T_bc_K=temperature,
             model_time=self.model_time.value,
             time_out=self.time_out.value,
             r_grid=rgrid_km,
@@ -2459,7 +2519,7 @@ class SURF:
             dlon=self.dlon.to_value(u.rad),
             tracers=[lon_tracers[:4] for lon_tracers in tracers],
             tracers_2d=self.tracers_2d,
-            mhd_options=self._plane_mhd_options() if self.mhd else None,
+            mhd_options=mhd_options,
             extra_output=extra_output,
             **initial,
         )
@@ -5911,6 +5971,10 @@ def load_SURF_run(filepath):
                     cme_data["flux_rope_handedness"][()]
                 )
                 cme_kwargs["flux_rope_twist"] = float(cme_data["flux_rope_twist"][()])
+            if "flux_rope_balance" in cme_data:
+                cme_kwargs["flux_rope_balance"] = bool(
+                    cme_data["flux_rope_balance"][()]
+                )
             cme = ConeCME(**cme_kwargs)
 
             cme.frame = cme_data["frame"][()].decode("utf-8")
