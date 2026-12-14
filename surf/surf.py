@@ -889,6 +889,10 @@ class SURF:
                      'hydro-pui': Compressible HLLC+PLM with pick-up ion deceleration
                      'hydro-pcm': Compressible HLLC+PCM solver
                      'hydro-pcm-pui': Compressible HLLC+PCM with pick-up ion deceleration
+                     'hydro-2d': Compressible HLLC+PLM solver in radius and longitude. The
+                                 longitudes are solved together, with a tangential velocity
+                                 stored in vt_grid. Needs frame='sidereal', latitude=0 and
+                                 the full range of longitudes.
                      'mhd': Ideal MHD with HLL+PLM+RK2 and physical vector fields
                      'mhd-pcm': Ideal MHD with HLL+PCM+Euler
             spinup: If True (default), run a spin-up period before t = 0 so the solar wind fills
@@ -897,7 +901,8 @@ class SURF:
                     domain starts from a uniform 400 km/s.
             parallel: Boolean flag to enable parallel computation across longitude slices
                       (default False). Uses joblib threading backend for parallelization. Set to
-                      False for debugging or if running on a single-core system.
+                      False for debugging or if running on a single-core system. The 'hydro-2d'
+                      solver has no independent slices, so it runs on one core either way.
             rho_boundary: Inner density boundary condition in kg/m³. An array of size nlon. Only
                           used by the hydro and MHD solvers. If not provided, defaults to realistic solar
                           wind density scaled from 1 AU (5 protons/cm³) using r⁻² scaling to r_min.
@@ -930,6 +935,7 @@ class SURF:
             print("[OK] Gradual pick-up ion deceleration enabled from 1 AU")
         self.solver = solver
         self.pui = solver.endswith("-pui")
+        self.solver_2d = solver.endswith("-2d")
 
         # Auto-determine compressible mode based on solver choice
         self.mhd = solver in ("mhd", "mhd-pcm")
@@ -938,6 +944,7 @@ class SURF:
             "hydro-pui",
             "hydro-pcm",
             "hydro-pcm-pui",
+            "hydro-2d",
         )
         if not self.mhd and (mhd_boundary is not None or mhd_gravity):
             raise ValueError("mhd_boundary and mhd_gravity require an MHD solver")
@@ -994,6 +1001,19 @@ class SURF:
 
         # Set up the latitude
         self.latitude = latitude.to(u.rad)
+
+        # The 2D solver's equations are for an inertial frame and the equatorial plane,
+        # and its longitudes are periodic.
+        if self.solver_2d:
+            if self.frame != "sidereal":
+                raise ValueError(f"The '{solver}' solver requires frame='sidereal'")
+            if self.latitude != 0 * u.rad:
+                raise ValueError(f"The '{solver}' solver requires latitude=0")
+            if self.nlon != self.nlon_full:
+                raise ValueError(
+                    f"The '{solver}' solver requires the full range of longitudes, "
+                    "without lon_out, lon_start or lon_stop"
+                )
 
         # Set up the time grid. The spin-up (buffer) period is long enough for the slowest
         # expected solar wind to cross the radial grid.
@@ -1184,6 +1204,9 @@ class SURF:
             # Use Fortran order for cache-efficient memory access during solve
             self.rho_grid = self._zeros_grid(rho_unit)
             self.temp_grid = self._zeros_grid(u.K)
+            if self.solver_2d:
+                # Speed towards increasing longitude
+                self.vt_grid = self._zeros_grid(self.kms)
             # Note: Grids are initialized to zero here and will be populated during solve()
             # Compute typical solar wind values at the inner boundary for use in
             # setting default CME values. Map typical 1 AU values to the model inner boundary
@@ -1747,30 +1770,22 @@ class SURF:
             final_streak_r,
         )
 
-    def _process_longitude_compressible(self, i, n_cme, n_hcs_max, streak_times):
+    def _compressible_tracers(self, i, n_cme, n_hcs_max, streak_times):
         """
-        Process a longitude using the compressible solver.
-
-        Uses self.solver to select the internal method string.
+        Describe the radial tracers of one longitude for the compressible solvers.
 
         Args:
-            i: Longitude index to process
+            i: Longitude index
             n_cme: Number of CMEs
             n_hcs_max: Maximum number of HCS particles
             streak_times: Streakline timing data
 
         Returns:
-            Tuple of (i, v, cme_r_bounds, cme_v_bounds, hcs_r, streak_r, rho_out, temp_out)
+            Tuple of (num_particles, particle_injection_rate, particle_release_rate,
+            particle_initial_positions, hcs_polarities, hcs_count_initial). The first four
+            describe the named tracer groups, with positions in km, and are None or empty
+            when there is nothing to track.
         """
-        # Compute radial grid in km for compressible solver
-        rgrid_km = (self.rrel.value - self.rrel.value[0]) * 695700.0 + self.r[0].to(
-            "km"
-        ).value
-        # Get boundary conditions for this longitude (avoid .value for speed)
-        v_bc_kms = self.input_v_ts[:, i].value  # km/s
-        rho_bc_kgm3 = self.input_rho_ts[:, i].value  # kg/m³
-        T_bc_K = self.input_temp_ts[:, i].value  # K
-
         # OPTIMIZATION: Skip particle tracking setup if nothing to track
         num_particles = None
         particle_injection_rate = None
@@ -1903,6 +1918,47 @@ class SURF:
             if len(num_particles) == 0:
                 num_particles = None
                 particle_injection_rate = None
+        return (
+            num_particles,
+            particle_injection_rate,
+            particle_release_rate,
+            particle_initial_positions,
+            hcs_polarities,
+            hcs_count_initial,
+        )
+
+    def _process_longitude_compressible(self, i, n_cme, n_hcs_max, streak_times):
+        """
+        Process a longitude using the compressible solver.
+
+        Uses self.solver to select the internal method string.
+
+        Args:
+            i: Longitude index to process
+            n_cme: Number of CMEs
+            n_hcs_max: Maximum number of HCS particles
+            streak_times: Streakline timing data
+
+        Returns:
+            Tuple of (i, v, cme_r_bounds, cme_v_bounds, hcs_r, streak_r, rho_out, temp_out)
+        """
+        # Compute radial grid in km for compressible solver
+        rgrid_km = (self.rrel.value - self.rrel.value[0]) * 695700.0 + self.r[0].to(
+            "km"
+        ).value
+        # Get boundary conditions for this longitude (avoid .value for speed)
+        v_bc_kms = self.input_v_ts[:, i].value  # km/s
+        rho_bc_kgm3 = self.input_rho_ts[:, i].value  # kg/m³
+        T_bc_K = self.input_temp_ts[:, i].value  # K
+
+        (
+            num_particles,
+            particle_injection_rate,
+            particle_release_rate,
+            particle_initial_positions,
+            hcs_polarities,
+            hcs_count_initial,
+        ) = self._compressible_tracers(i, n_cme, n_hcs_max, streak_times)
 
         # Call compressible solver function with selected Riemann solver and particle tracking
         # Strip units from time arrays for solver
@@ -1960,6 +2016,51 @@ class SURF:
                 unit = u.T if key.startswith("b") else u.m / u.s
                 getattr(self, key + "_grid")[:, :, i] = values * unit
 
+        return self._compressible_longitude_result(
+            i,
+            v_out_kms,
+            rho_out_kgm3,
+            temp_out_K,
+            particle_data,
+            n_cme,
+            n_hcs_max,
+            streak_times,
+            hcs_polarities,
+            hcs_count_initial,
+        )
+
+    def _compressible_longitude_result(
+        self,
+        i,
+        v_out_kms,
+        rho_out_kgm3,
+        temp_out_K,
+        particle_data,
+        n_cme,
+        n_hcs_max,
+        streak_times,
+        hcs_polarities,
+        hcs_count_initial,
+    ):
+        """
+        Collect the output of one longitude from a compressible solver.
+
+        Args:
+            i: Longitude index
+            v_out_kms: Speed at each output time and radius, in km/s
+            rho_out_kgm3: Density at each output time and radius, in kg/m³
+            temp_out_K: Temperature at each output time and radius, in K
+            particle_data: Tracer trajectories of this longitude, or None
+            n_cme: Number of CMEs
+            n_hcs_max: Maximum number of HCS particles
+            streak_times: Streakline timing data
+            hcs_polarities: Polarity of each HCS crossing on this longitude
+            hcs_count_initial: Number of HCS crossings carried over from a restart
+
+        Returns:
+            Tuple of (i, v, cme_r_bounds, cme_v_bounds, hcs_r, streak_r, rho_out, temp_out,
+            final_v, final_cme_r, final_cme_v, final_hcs_r, final_hcs_count, final_streak_r)
+        """
         # Extract particle positions at output times
         # Particle positions and velocities are populated from trajectories.
         cme_particles_r_out = np.full((n_cme, self.nt_out, 2), np.nan)
@@ -2050,6 +2151,75 @@ class SURF:
             final_streak_r,
         )
 
+    def _process_plane_compressible(self, n_cme, n_hcs_max, streak_times):
+        """
+        Process every longitude together using the 2D compressible solver.
+
+        The plasma grids, including the tangential speed, are stored here. The tracers of
+        each longitude are returned in the format of process_longitude.
+
+        Args:
+            n_cme: Number of CMEs
+            n_hcs_max: Maximum number of HCS particles
+            streak_times: Streakline timing data
+
+        Returns:
+            List of the output tuple of each longitude, as from process_longitude, holding
+            views of the plasma grids.
+        """
+        rgrid_km = (self.rrel.value - self.rrel.value[0]) * 695700.0 + self.r[0].to(
+            "km"
+        ).value
+        tracers = [
+            self._compressible_tracers(i, n_cme, n_hcs_max, streak_times)
+            for i in range(self.nlon)
+        ]
+
+        # Check for restart state (v, rho, temp and vt initial fields)
+        initial = {}
+        for key, attr in (
+            ("v_init_kms", "_v_init"),
+            ("rho_init_kgm3", "_rho_init"),
+            ("T_init_K", "_temp_init"),
+        ):
+            profiles = getattr(self, attr, None)
+            if profiles is not None:
+                initial[key] = np.stack([profiles[i] for i in range(self.nlon)], axis=1)
+        if getattr(self, "_vt_init", None) is not None:
+            initial["vt_init_kms"] = self._vt_init
+
+        v, rho, temp, vt, particle_data = solve_plane_compressible(
+            v_bc_kms=self.input_v_ts.value,
+            rho_bc_kgm3=self.input_rho_ts.value,
+            T_bc_K=self.input_temp_ts.value,
+            model_time=self.model_time.value,
+            time_out=self.time_out.value,
+            r_grid=rgrid_km,
+            gamma=self.gamma,
+            riemann=_compressible_method_from_solver(self.solver),
+            tracers=[lon_tracers[:4] for lon_tracers in tracers],
+            **initial,
+        )
+        self.v_grid = v << self.kms
+        self.rho_grid = rho << rho_unit
+        self.temp_grid = temp << u.K
+        self.vt_grid = vt << self.kms
+
+        return [
+            self._compressible_longitude_result(
+                i,
+                v[:, :, i],
+                rho[:, :, i],
+                temp[:, :, i],
+                particle_data[i],
+                n_cme,
+                n_hcs_max,
+                streak_times,
+                *tracers[i][4:],
+            )
+            for i in range(self.nlon)
+        ]
+
     def set_gamma(self, new_gamma):
         """
         Update the adiabatic index gamma and recalculate temperature boundary conditions.
@@ -2105,6 +2275,8 @@ class SURF:
             temp = self.temp_grid[-1, :, :].value.copy()
 
         state = {"v": v, "rho": rho, "temp": temp}
+        if self.solver_2d:
+            state["vt"] = self.vt_grid[-1, :, :].value.copy()
         if self.mhd:
             state["mhd"] = {
                 key: getattr(self, key + "_grid")[-1].to_value(u.T).copy()
@@ -2180,6 +2352,16 @@ class SURF:
         self._v_init = {}
         for i in range(self.nlon):
             self._v_init[i] = v[:, i].copy()
+
+        # Store the tangential speed for a 2D solver restart
+        self._vt_init = None
+        if self.solver_2d and state.get("vt") is not None:
+            if state["vt"].shape != expected_shape:
+                raise ValueError(
+                    f"state['vt'] shape {state['vt'].shape} does not match model grid "
+                    f"{expected_shape}"
+                )
+            self._vt_init = state["vt"].copy()
 
         # Store rho/temp init for compressible solver restart
         self._rho_init = None
@@ -2456,7 +2638,12 @@ class SURF:
         self._final_hcs_r_state = {}
         self._final_hcs_count_state = {}
         self._final_streak_r_state = {}
-        if self.parallel:
+        if self.solver_2d:
+            # The 2D solver advances every longitude together
+            results = self._process_plane_compressible(
+                n_cme_tracers, n_hcs_max, streak_times
+            )
+        elif self.parallel:
             # Parallel execution using joblib
             results = Parallel(n_jobs=-1, backend="threading")(
                 delayed(self.process_longitude)(
@@ -2487,7 +2674,9 @@ class SURF:
             final_hcs_count,
             final_streak_r,
         ) in results:
-            self.v_grid[:, :, i] = v * self.kms
+            # The 2D solver has already stored its plasma grids
+            if not self.solver_2d:
+                self.v_grid[:, :, i] = v * self.kms
             self.cme_particles_r[:, :, :, i] = cme_r_bounds * u.dimensionless_unscaled
             self.cme_particles_v[:, :, :, i] = cme_v_bounds * u.dimensionless_unscaled
             if self.track_b:
@@ -2498,7 +2687,7 @@ class SURF:
                 )
 
             # Save density and temperature output for compressible solver
-            if self.compressible:
+            if self.compressible and not self.solver_2d:
                 self.rho_grid[:, :, i] = rho_out * rho_unit
                 self.temp_grid[:, :, i] = temp_out * u.K
             self._final_v_state[i] = final_v
@@ -2551,6 +2740,7 @@ class SURF:
         self._hcs_count_init = None
         self._streak_r_init = None
         self._mhd_init = None
+        self._vt_init = None
 
     def save(self, tag=""):
         """
@@ -2672,6 +2862,7 @@ class SURF:
             "temp_boundary",
             "rho_grid",
             "temp_grid",
+            "vt_grid",
         ]
 
         for k, v in self.__dict__.items():
@@ -2726,7 +2917,7 @@ class SURF:
                     dset.attrs["unit"] = v.unit.to_string()
 
                 # Add dimension labels for grid arrays
-                if k in ["rho_grid", "temp_grid"]:
+                if k in ["rho_grid", "temp_grid", "vt_grid"]:
                     dset.dims[0].label = "time"
                     dset.dims[1].label = "radius"
                     dset.dims[2].label = "longitude"
@@ -2942,6 +3133,7 @@ def surf_constants():
         "hydro-pui",
         "hydro-pcm",
         "hydro-pcm-pui",
+        "hydro-2d",
         "mhd",
         "mhd-pcm",
     )
@@ -3105,6 +3297,7 @@ def solve_chunked(
     mhd_chunks = {key: [] for key in ("br", "bt", "bn")} if model.mhd else {}
     rho_chunks = []
     temp_chunks = []
+    vt_chunks = []
     b_chunks = []
     cme_r_chunks = []
     cme_v_chunks = []
@@ -3200,6 +3393,8 @@ def solve_chunked(
         if model.compressible:
             model.rho_grid = model._zeros_grid(rho_unit)
             model.temp_grid = model._zeros_grid(u.K)
+        if model.solver_2d:
+            model.vt_grid = model._zeros_grid(model.kms)
 
         chunk_model_time = model.model_time
         if state is not None and not model.compressible:
@@ -3290,6 +3485,8 @@ def solve_chunked(
             if model.compressible:
                 rho_chunks.append(model.rho_grid.value)
                 temp_chunks.append(model.temp_grid.value)
+            if model.solver_2d:
+                vt_chunks.append(model.vt_grid.value)
             if model.track_b and hasattr(model, "b_grid"):
                 b_chunks.append(model.b_grid.copy())
             cme_r_chunks.append(model.cme_particles_r.value.copy())
@@ -3321,6 +3518,8 @@ def solve_chunked(
     if model.compressible:
         model.rho_grid = np.concatenate(rho_chunks, axis=0) << rho_unit
         model.temp_grid = np.concatenate(temp_chunks, axis=0) << u.K
+    if model.solver_2d:
+        model.vt_grid = np.concatenate(vt_chunks, axis=0) << model.kms
     if b_chunks:
         model.b_grid = np.concatenate(b_chunks, axis=0)
     if hcs_chunks:
@@ -3357,6 +3556,8 @@ def solve_chunked(
     if model.compressible:
         timeline_lengths["rho_grid"] = model.rho_grid.shape[0]
         timeline_lengths["temp_grid"] = model.temp_grid.shape[0]
+    if model.solver_2d:
+        timeline_lengths["vt_grid"] = model.vt_grid.shape[0]
     if model.track_b:
         timeline_lengths["b_grid"] = model.b_grid.shape[0]
         timeline_lengths["hcs_particles_r"] = model.hcs_particles_r.shape[1]
@@ -3427,6 +3628,7 @@ def _compressible_method_from_solver(solver_name):
         "hydro-pui": "hllc-plm-rk2",
         "hydro-pcm": "hllc-pcm",
         "hydro-pcm-pui": "hllc-pcm",
+        "hydro-2d": "hllc-plm-rk2",
     }
     if solver_name not in method_map:
         raise ValueError(f"Solver '{solver_name}' is not a compressible solver.")
@@ -4130,21 +4332,9 @@ def solve_radial_compressible(
     r_grid_m = r_grid * KM_TO_M
 
     # Create output time grid for solver - include spin-up snapshots
-    spinup_time_seconds = time_out_seconds[0] - model_time_seconds[0]
-    n_spinup_snaps = max(5, int(spinup_time_seconds / 86400))
-    spinup_sampled = np.linspace(
-        model_time_seconds[0], time_out_seconds[0], n_spinup_snaps, endpoint=False
+    t_grid_combined, n_spinup = _compressible_output_times(
+        model_time_seconds, time_out_seconds, restart=v_init_si is not None
     )
-    t_grid_combined = np.concatenate([spinup_sampled, time_out_seconds])
-    if spinup_time_seconds <= 0:
-        spinup_sampled = np.array([], dtype=float)
-        t_grid_combined = np.asarray(time_out_seconds)
-    elif v_init_si is not None:
-        # A restart already contains a relaxed state. Extra spin-up samples
-        # would subdivide its first physical step and change the trajectory,
-        # so a chunked run would no longer reproduce a single solve().
-        spinup_sampled = np.asarray([model_time_seconds[0]])
-        t_grid_combined = np.concatenate([spinup_sampled, time_out_seconds])
 
     # Initialize solver with selected method string.
     options = dict(mhd_options or {})
@@ -4183,7 +4373,6 @@ def solve_radial_compressible(
     )
 
     # Extract output times (skip spin-up)
-    n_spinup = len(spinup_sampled)
     if extra_output is not None and riemann.startswith("mhd"):
         for key in ("br", "bt", "bn"):
             extra_output[key] = results[key][n_spinup:]
@@ -4225,34 +4414,204 @@ def solve_radial_compressible(
     # Extract and convert particle data if present
     particle_data = None
     if "particles" in results:
-        particle_data_si = results["particles"]
-
-        # Convert positions to km
-        particle_data = {"groups": {}}
-        for group_name, group_data in particle_data_si["groups"].items():
-            # Convert positions from m to km
-            r_si = np.asarray(group_data["r"])
-            v_si = np.asarray(group_data["v"])
-            t_sec = np.asarray(group_data["t"])
-
-            if r_si.size == 0:
-                r_km = empty_array
-                v_km = empty_array
-                t_sec = empty_array
-            else:
-                r_km = r_si / KM_TO_M
-                v_km = v_si / KM_TO_M
-
-            particle_data["groups"][group_name] = {
-                "r": r_km,  # km
-                "v": v_km,  # km/s
-                "t": t_sec,  # seconds
-                "t_inject": group_data["t_inject"],  # seconds
-                "active": group_data["active"],
-                "n_particles": group_data["n_particles"],
-            }
+        particle_data = _tracers_to_km(results["particles"])
 
     return v_out_kms, rho_out_kgm3, temp_out, particle_data
+
+
+def _compressible_output_times(model_time, time_out, restart):
+    """
+    Form the output times of a compressible solver, including snapshots of the spin-up.
+
+    Args:
+        model_time: Model times, in s, which start at the beginning of the spin-up.
+        time_out: Output times of the model, in s.
+        restart: Whether the solver starts from the final state of an earlier run.
+
+    Returns:
+        t_grid: The spin-up snapshot times followed by the output times, in s.
+        n_spinup: The number of spin-up snapshots.
+    """
+    spinup_time_seconds = time_out[0] - model_time[0]
+    n_spinup_snaps = max(5, int(spinup_time_seconds / 86400))
+    spinup_sampled = np.linspace(
+        model_time[0], time_out[0], n_spinup_snaps, endpoint=False
+    )
+    t_grid = np.concatenate([spinup_sampled, time_out])
+    if spinup_time_seconds <= 0:
+        spinup_sampled = np.array([], dtype=float)
+        t_grid = np.asarray(time_out)
+    elif restart:
+        # A restart already contains a relaxed state. Extra spin-up samples
+        # would subdivide its first physical step and change the trajectory,
+        # so a chunked run would no longer reproduce a single solve().
+        spinup_sampled = np.asarray([model_time[0]])
+        t_grid = np.concatenate([spinup_sampled, time_out])
+    return t_grid, len(spinup_sampled)
+
+
+def _tracers_to_km(particle_data_si):
+    """
+    Convert tracer trajectories from a compressible solver to SURF units.
+
+    Args:
+        particle_data_si: Dictionary holding the tracer 'groups' of a solver, in m and m/s.
+
+    Returns:
+        particle_data: The same groups, with positions in km and velocities in km/s.
+    """
+    KM_TO_M = 1e3  # m/km
+    particle_data = {"groups": {}}
+    for group_name, group_data in particle_data_si["groups"].items():
+        # Convert positions from m to km
+        r_si = np.asarray(group_data["r"])
+        v_si = np.asarray(group_data["v"])
+        t_sec = np.asarray(group_data["t"])
+
+        if r_si.size == 0:
+            r_km = empty_array
+            v_km = empty_array
+            t_sec = empty_array
+        else:
+            r_km = r_si / KM_TO_M
+            v_km = v_si / KM_TO_M
+
+        particle_data["groups"][group_name] = {
+            "r": r_km,  # km
+            "v": v_km,  # km/s
+            "t": t_sec,  # seconds
+            "t_inject": group_data["t_inject"],  # seconds
+            "active": group_data["active"],
+            "n_particles": group_data["n_particles"],
+        }
+    return particle_data
+
+
+def solve_plane_compressible(
+    v_bc_kms,
+    rho_bc_kgm3,
+    T_bc_K,
+    model_time,
+    time_out,
+    r_grid,
+    gamma=1.5,
+    riemann="hllc-plm-rk2",
+    tracers=None,
+    v_init_kms=None,
+    rho_init_kgm3=None,
+    T_init_K=None,
+    vt_init_kms=None,
+):
+    """
+    Solve the solar wind in the equatorial plane with the 2D compressible solver.
+
+    This is the counterpart of solve_radial_compressible for the CompressibleSolver2D
+    class, which advances every longitude together and allows flow between them. It
+    handles the unit conversions and the spin-up.
+
+    Parameters
+    ----------
+    v_bc_kms : array
+        Inner boundary speed time series in km/s, shape (nt, nlon)
+    rho_bc_kgm3 : array
+        Inner boundary mass density time series in kg/m³, shape (nt, nlon)
+    T_bc_K : array
+        Inner boundary temperature time series in Kelvin, shape (nt, nlon)
+    model_time : array
+        Model time grid in seconds, shape (nt,). Includes the spin-up period.
+    time_out : array
+        Output time grid in seconds, shape (nt_out,)
+    r_grid : array
+        Radial grid in km, shape (nr,)
+    gamma : float, optional
+        Adiabatic index (default: 1.5)
+    riemann : str, optional
+        Method string of the form 'hllc-{pcm|plm}[-{euler|rk2}]' (default: 'hllc-plm-rk2')
+    tracers : list, optional
+        For each longitude, None or the (num_particles, particle_injection_rate,
+        particle_release_rate, particle_initial_positions) dictionaries of its tracer
+        groups, as for solve_radial_compressible. Positions are in km.
+    v_init_kms, rho_init_kgm3, T_init_K, vt_init_kms : array, optional
+        Initial speed (km/s), mass density (kg/m³), temperature (K) and tangential speed
+        (km/s) for a restart, shape (nr, nlon)
+
+    Returns
+    -------
+    v_out_kms : array
+        Speed in km/s, shape (nt_out, nr, nlon)
+    rho_out_kgm3 : array
+        Mass density in kg/m³, shape (nt_out, nr, nlon)
+    temp_out : array
+        Temperature in Kelvin, shape (nt_out, nr, nlon)
+    vt_out_kms : array
+        Tangential speed, positive towards increasing longitude, in km/s, shape
+        (nt_out, nr, nlon)
+    particle_data : list
+        For each longitude, a dictionary holding its tracer 'groups', with positions in km,
+        or None if it has no tracers
+    """
+    from surf.surf_solvers import CompressibleSolver2D
+
+    KM_TO_M = 1e3  # m/km
+
+    # Convert tracer positions to m
+    nlon = v_bc_kms.shape[1]
+    tracers_si = None
+    if tracers is not None:
+        tracers_si = []
+        for lon_tracers in tracers:
+            if lon_tracers is None or lon_tracers[0] is None:
+                tracers_si.append(None)
+                continue
+            num_particles, injection_rate, release_rate, initial_positions = lon_tracers
+            initial_positions_si = {
+                name: (np.asarray(positions) * KM_TO_M).tolist()
+                for name, positions in (initial_positions or {}).items()
+            }
+            tracers_si.append(
+                (num_particles, injection_rate, release_rate, initial_positions_si)
+            )
+
+    # Output times for the solver, including spin-up snapshots
+    t_grid, n_spinup = _compressible_output_times(
+        model_time, time_out, restart=v_init_kms is not None
+    )
+
+    parts = riemann.lower().split("-")
+    solver = CompressibleSolver2D(
+        r_grid * KM_TO_M,
+        nlon,
+        gamma=gamma,
+        cfl=0.7 if "plm" in riemann else 0.8,
+        reconstruction=parts[1] if len(parts) > 1 else "plm",
+        time_integration=parts[2] if len(parts) > 2 else "euler",
+    )
+    results = solver.solve(
+        t_grid=t_grid,
+        v_bc=v_bc_kms * KM_TO_M,
+        rho_bc=rho_bc_kgm3,
+        T_bc=T_bc_K,
+        bc_times=model_time,
+        tracers=tracers_si,
+        particle_step_times=model_time,
+        v_init=v_init_kms * KM_TO_M if v_init_kms is not None else None,
+        rho_init=rho_init_kgm3,
+        T_init=T_init_K,
+        vt_init=vt_init_kms * KM_TO_M if vt_init_kms is not None else None,
+        n_skip=n_spinup,
+    )
+
+    # Convert to SURF units in place, as these arrays are large
+    v_out_kms = results["v"]
+    v_out_kms /= KM_TO_M
+    vt_out_kms = results["vt"]
+    vt_out_kms /= KM_TO_M
+    particle_data = [
+        _tracers_to_km(lon_particles) if lon_particles is not None else None
+        for lon_particles in results["particles"]
+    ]
+
+    return v_out_kms, results["rho"], results["T"], vt_out_kms, particle_data
 
 
 @jit(nopython=True, nogil=True, cache=surf_constants()["numba_cache"])
@@ -4957,6 +5316,10 @@ def load_SURF_run(filepath):
             if "temp_grid" in data:
                 model.temp_grid = data["temp_grid"][()] << unit(
                     data["temp_grid"].attrs["unit"]
+                )
+            if "vt_grid" in data:
+                model.vt_grid = data["vt_grid"][()] << unit(
+                    data["vt_grid"].attrs["unit"]
                 )
 
         if track_streak:

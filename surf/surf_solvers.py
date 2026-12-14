@@ -9,6 +9,7 @@ __all__ = [
     "K_B_SI",
     "M_P_SI",
     "CompressibleSolver",
+    "CompressibleSolver2D",
     "benchmark_solvers",
     "create_solver",
     "list_available_methods",
@@ -200,6 +201,115 @@ def _catch_up_particles_huxt_batch(
         previous_particle_time = particle_time
         particle_step_idx += 1
     return particle_step_idx, previous_particle_time
+
+
+# Tracer bookkeeping
+
+
+def _pack_tracers(
+    r, v_initial, num_particles, injection_times, release_times, initial_positions
+):
+    """Flatten named tracer groups into the arrays used by the compiled loops.
+
+    Parameters
+    ----------
+    r, v_initial : ndarray
+        Radial cell centres, in m, and the initial radial velocity there, in m/s.
+    num_particles : mapping or None
+        Number of tracers in each named group.
+    injection_times, release_times : mapping or None
+        Injection and release times of each group's tracers, in s. A group with no
+        release times is released as it is injected.
+    initial_positions : mapping or None
+        Radii of the tracers that start inside the domain, in m.
+
+    Returns
+    -------
+    tuple
+        Tracer radii, velocities, active and injected flags, injection and release
+        times, boundary behaviours and positive-time flags, as flat arrays.
+    dict
+        Each group's size, times and first index in the flat arrays.
+    """
+    num_particles = dict(num_particles or {})
+    p_r, p_v, p_active, p_inj_times, p_rel_times = [], [], [], [], []
+    p_behaviors, p_positive_time = [], []
+    groups = {}
+    for group_name, n_p in num_particles.items():
+        inj_times = list(injection_times[group_name])
+        rel_times = (
+            release_times[group_name]
+            if release_times and group_name in release_times
+            else inj_times
+        )
+        is_cme = "cme" in group_name.lower()
+        positions = list(
+            initial_positions.get(group_name, []) if initial_positions else []
+        )
+        groups[group_name] = {
+            "n_particles": n_p,
+            "injection_times": inj_times,
+            "release_times": rel_times,
+            "start": len(p_r),
+        }
+        for particle_id in range(n_p):
+            has_initial = particle_id < len(positions)
+            r_p = positions[particle_id] if has_initial else np.nan
+            p_r.append(r_p)
+            p_v.append(np.interp(r_p, r, v_initial) if has_initial else np.nan)
+            p_active.append(has_initial)
+            p_inj_times.append(inj_times[particle_id])
+            p_rel_times.append(rel_times[particle_id])
+            p_behaviors.append(1 if is_cme else 0)
+            p_positive_time.append(is_cme)
+
+    p_active = np.asarray(p_active, dtype=bool)
+    arrays = (
+        np.asarray(p_r, dtype=float),
+        np.asarray(p_v, dtype=float),
+        p_active,
+        p_active.copy(),
+        np.asarray(p_inj_times, dtype=float),
+        np.asarray(p_rel_times, dtype=float),
+        np.asarray(p_behaviors, dtype=np.int64),
+        np.asarray(p_positive_time, dtype=bool),
+    )
+    return arrays, groups
+
+
+def _unpack_tracers(groups, rec_r, rec_v, rec_t, rec_on, p_active, p_injected):
+    """Add each tracer group's recorded trajectories to its description.
+
+    Each tracer's trajectory holds the output times at which it was active, padded
+    with NaN to the longest trajectory in its group.
+
+    Parameters
+    ----------
+    groups : dict
+        Group descriptions from :func:`_pack_tracers`, updated in place.
+    rec_r, rec_v, rec_t, rec_on : ndarray
+        Tracer radii, velocities and times at each output time, and whether each
+        tracer was active then.
+    p_active, p_injected : ndarray
+        Final active and injected flags of each tracer.
+
+    Returns
+    -------
+    None
+    """
+    for group in groups.values():
+        start = group.pop("start")
+        stop = start + group["n_particles"]
+        lengths = [int(np.count_nonzero(rec_on[k])) for k in range(start, stop)]
+        max_len = max(lengths, default=0)
+        for key, record in (("r", rec_r), ("v", rec_v), ("t", rec_t)):
+            trajectories = np.full((len(lengths), max_len), np.nan)
+            for row, k in enumerate(range(start, stop)):
+                trajectories[row, : lengths[row]] = record[k, rec_on[k]]
+            group[key] = trajectories
+        group["t_inject"] = np.array(group["injection_times"])
+        group["active"] = p_active[start:stop]
+        group["particles_injected"] = int(np.sum(p_injected[start:stop]))
 
 
 # Boundary conditions
@@ -1320,58 +1430,23 @@ class CompressibleSolver:
 
         # Pack every named tracer group into flat arrays, so the compiled loop
         # updates CME, HCS and streakline tracers together.
-        num_particles = dict(num_particles or {})
-        v_initial = self.U[:, 1] / self.U[:, 0]
-        p_r, p_v, p_active, p_inj_times, p_rel_times = [], [], [], [], []
-        p_behaviors, p_positive_time = [], []
-        groups = {}
-        for group_name, n_p in num_particles.items():
-            inj_times = list(particle_injection_rate[group_name])
-            rel_times = (
-                particle_release_rate[group_name]
-                if particle_release_rate and group_name in particle_release_rate
-                else inj_times
-            )
-            is_cme = "cme" in group_name.lower()
-            initial_positions = list(
-                particle_initial_positions.get(group_name, [])
-                if particle_initial_positions
-                else []
-            )
-            groups[group_name] = {
-                "n_particles": n_p,
-                "injection_times": inj_times,
-                "release_times": rel_times,
-                "start": len(p_r),
-            }
-            for particle_id in range(n_p):
-                has_initial = particle_id < len(initial_positions)
-                r_p = initial_positions[particle_id] if has_initial else np.nan
-                p_r.append(r_p)
-                p_v.append(np.interp(r_p, self.r, v_initial) if has_initial else np.nan)
-                p_active.append(has_initial)
-                p_inj_times.append(inj_times[particle_id])
-                p_rel_times.append(rel_times[particle_id])
-                p_behaviors.append(1 if is_cme else 0)
-                p_positive_time.append(is_cme)
-
-        p_active = np.asarray(p_active, dtype=bool)
+        particles, groups = _pack_tracers(
+            self.r,
+            self.U[:, 1] / self.U[:, 0],
+            num_particles,
+            particle_injection_rate,
+            particle_release_rate,
+            particle_initial_positions,
+        )
         if particle_step_times is None:
             particle_step_times = t_grid
         particles = (
-            np.asarray(p_r, dtype=float),
-            np.asarray(p_v, dtype=float),
-            p_active,
-            p_active.copy(),
-            np.asarray(p_inj_times, dtype=float),
-            np.asarray(p_rel_times, dtype=float),
-            np.asarray(p_behaviors, dtype=np.int64),
-            np.asarray(p_positive_time, dtype=bool),
+            *particles,
             np.ascontiguousarray(particle_step_times, dtype=float),
         )
 
         nt = len(t_grid)
-        n_tracers = len(p_r)
+        n_tracers = particles[0].size
         outputs = (
             np.zeros((nt, self.nr)),
             np.zeros((nt, self.nr)),
@@ -1397,26 +1472,963 @@ class CompressibleSolver:
             },
         }
 
-        # Each tracer's trajectory holds the output times at which it was active,
-        # padded with NaN to the longest trajectory in its group.
         if groups:
-            p_active, p_injected = particles[2], particles[3]
-            for group in groups.values():
-                start = group.pop("start")
-                stop = start + group["n_particles"]
-                lengths = [int(np.count_nonzero(rec_on[k])) for k in range(start, stop)]
-                max_len = max(lengths, default=0)
-                for key, record in (("r", rec_r), ("v", rec_v), ("t", rec_t)):
-                    trajectories = np.full((len(lengths), max_len), np.nan)
-                    for row, k in enumerate(range(start, stop)):
-                        trajectories[row, : lengths[row]] = record[k, rec_on[k]]
-                    group[key] = trajectories
-                group["t_inject"] = np.array(group["injection_times"])
-                group["active"] = p_active[start:stop]
-                group["particles_injected"] = int(np.sum(p_injected[start:stop]))
+            _unpack_tracers(
+                groups, rec_r, rec_v, rec_t, rec_on, particles[2], particles[3]
+            )
             results["particles"] = {"groups": groups}
 
         return results
+
+
+# Two-dimensional (radius, longitude) solver
+#
+# Conserved states are [rho, rho*vr, E, rho*r*vt] and primitive states are
+# [rho, vr, p, vt], where vt is the velocity towards increasing longitude. Fluxes
+# are ordered [mass, radial momentum, energy, tangential momentum].
+
+
+@njit(cache=NUMBA_CACHE)
+def _riemann_hllc_2d(rho_l, vn_l, vt_l, p_l, rho_r, vn_r, vt_r, p_r, gamma):
+    """Compute the HLLC flux through a face for states with a transverse velocity.
+
+    Parameters
+    ----------
+    rho_l, vn_l, vt_l, p_l : float
+        Left density, velocities normal and transverse to the face, and pressure.
+    rho_r, vn_r, vt_r, p_r : float
+        Right density, velocities normal and transverse to the face, and pressure.
+    gamma : float
+        Adiabatic index.
+
+    Returns
+    -------
+    tuple of float
+        Mass, normal-momentum, energy, and transverse-momentum flux.
+    """
+    c_l = np.sqrt(gamma * p_l / rho_l)
+    c_r = np.sqrt(gamma * p_r / rho_r)
+    E_l = p_l / (gamma - 1.0) + 0.5 * rho_l * vn_l**2 + 0.5 * rho_l * vt_l**2
+    E_r = p_r / (gamma - 1.0) + 0.5 * rho_r * vn_r**2 + 0.5 * rho_r * vt_r**2
+
+    # Wave speed estimates
+    S_l = min(vn_l - c_l, vn_r - c_r)
+    S_r = max(vn_l + c_l, vn_r + c_r)
+
+    if S_l >= 0:
+        # Supersonic flow in the positive direction
+        mass = rho_l * vn_l
+        return mass, mass * vn_l + p_l, (E_l + p_l) * vn_l, mass * vt_l
+    elif S_r <= 0:
+        # Supersonic flow in the negative direction
+        mass = rho_r * vn_r
+        return mass, mass * vn_r + p_r, (E_r + p_r) * vn_r, mass * vt_r
+
+    # Contact wave speed. The denominator is at most -(rho_l * c_l + rho_r * c_r), so
+    # it is negative for any physical pair of states.
+    denom = rho_l * (S_l - vn_l) - rho_r * (S_r - vn_r)
+    if denom < 0:
+        S_c = (
+            p_r - p_l + rho_l * vn_l * (S_l - vn_l) - rho_r * vn_r * (S_r - vn_r)
+        ) / denom
+    else:
+        S_c = 0.5 * (vn_l + vn_r)
+
+    if S_c >= 0:
+        # Left star state. The transverse velocity is carried with the mass flux.
+        factor = rho_l * (S_l - vn_l) / (S_l - S_c)
+        E_star = factor * (
+            E_l / rho_l + (S_c - vn_l) * (S_c + p_l / (rho_l * (S_l - vn_l)))
+        )
+        mass = rho_l * vn_l + S_l * (factor - rho_l)
+        return (
+            mass,
+            rho_l * vn_l * vn_l + p_l + S_l * (factor * S_c - rho_l * vn_l),
+            (E_l + p_l) * vn_l + S_l * (E_star - E_l),
+            mass * vt_l,
+        )
+    # Right star state
+    factor = rho_r * (S_r - vn_r) / (S_r - S_c)
+    E_star = factor * (
+        E_r / rho_r + (S_c - vn_r) * (S_c + p_r / (rho_r * (S_r - vn_r)))
+    )
+    mass = rho_r * vn_r + S_r * (factor - rho_r)
+    return (
+        mass,
+        rho_r * vn_r * vn_r + p_r + S_r * (factor * S_c - rho_r * vn_r),
+        (E_r + p_r) * vn_r + S_r * (E_star - E_r),
+        mass * vt_r,
+    )
+
+
+@njit(cache=NUMBA_CACHE)
+def _primitives_2d(U, r, gamma, q):
+    """Convert the conserved states of the plane to primitive variables.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, with shape (nlon, nr, 4).
+    r : ndarray
+        Cell-centre radii.
+    gamma : float
+        Adiabatic index.
+    q : ndarray
+        Primitive states, filled in place.
+
+    Returns
+    -------
+    None
+    """
+    for j in range(U.shape[0]):
+        for i in range(U.shape[1]):
+            rho = max(U[j, i, 0], SMALL_RHO)
+            vr = U[j, i, 1] / rho
+            vt = U[j, i, 3] / (rho * r[i])
+            eint = (U[j, i, 2] - 0.5 * rho * vr * vr - 0.5 * rho * vt * vt) / rho
+            q[j, i, 0] = rho
+            q[j, i, 1] = vr
+            q[j, i, 2] = max(rho * eint * (gamma - 1.0), SMALL_P)
+            q[j, i, 3] = vt
+
+
+@njit(cache=NUMBA_CACHE)
+def _radial_fluxes_2d(q, nr, gamma, use_plm, slopes, fluxes):
+    """Compute the fluxes through the radial faces of one longitude.
+
+    The reconstruction is that of the 1D solver: limited slopes in the interior, a
+    one-sided slope in the boundary cell and linear extrapolation to the outer face.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states of the longitude, with shape (nr, 4).
+    nr : int
+        Number of radial cells.
+    gamma : float
+        Adiabatic index.
+    use_plm : bool
+        Whether to use PLM reconstruction.
+    slopes : ndarray
+        Work array, with shape (nr, 4).
+    fluxes : ndarray
+        Fluxes through the nr + 1 radial faces, filled in place.
+
+    Returns
+    -------
+    None
+    """
+    plm = use_plm and nr >= 3
+    for k in range(4):
+        slopes[0, k] = q[1, k] - q[0, k] if plm else 0.0
+        slopes[nr - 1, k] = 0.0
+    for i in range(1, nr - 1):
+        for k in range(4):
+            if plm:
+                slopes[i, k] = _mc_limiter(q[i, k] - q[i - 1, k], q[i + 1, k] - q[i, k])
+            else:
+                slopes[i, k] = 0.0
+
+    # Inner boundary
+    fluxes[0, 0], fluxes[0, 1], fluxes[0, 2], fluxes[0, 3] = _riemann_hllc_2d(
+        q[0, 0], q[0, 1], q[0, 3], q[0, 2], q[0, 0], q[0, 1], q[0, 3], q[0, 2], gamma
+    )
+
+    # Internal interfaces
+    for i in range(1, nr):
+        rho_l = max(q[i - 1, 0] + 0.5 * slopes[i - 1, 0], SMALL_RHO)
+        vr_l = q[i - 1, 1] + 0.5 * slopes[i - 1, 1]
+        p_l = max(q[i - 1, 2] + 0.5 * slopes[i - 1, 2], SMALL_P)
+        vt_l = q[i - 1, 3] + 0.5 * slopes[i - 1, 3]
+        rho_r = max(q[i, 0] - 0.5 * slopes[i, 0], SMALL_RHO)
+        vr_r = q[i, 1] - 0.5 * slopes[i, 1]
+        p_r = max(q[i, 2] - 0.5 * slopes[i, 2], SMALL_P)
+        vt_r = q[i, 3] - 0.5 * slopes[i, 3]
+        fluxes[i, 0], fluxes[i, 1], fluxes[i, 2], fluxes[i, 3] = _riemann_hllc_2d(
+            rho_l, vr_l, vt_l, p_l, rho_r, vr_r, vt_r, p_r, gamma
+        )
+
+    # Outer boundary - 2nd order extrapolation
+    last = nr - 1
+    prev = max(nr - 2, 0)
+    weight = 0.5 if use_plm else 0.0
+    rho_f = max(q[last, 0] + weight * (q[last, 0] - q[prev, 0]), SMALL_RHO)
+    vr_f = q[last, 1] + weight * (q[last, 1] - q[prev, 1])
+    p_f = max(q[last, 2] + weight * (q[last, 2] - q[prev, 2]), SMALL_P)
+    vt_f = q[last, 3] + weight * (q[last, 3] - q[prev, 3])
+    fluxes[nr, 0], fluxes[nr, 1], fluxes[nr, 2], fluxes[nr, 3] = _riemann_hllc_2d(
+        rho_f, vr_f, vt_f, p_f, rho_f, vr_f, vt_f, p_f, gamma
+    )
+
+
+@njit(cache=NUMBA_CACHE)
+def _azimuthal_fluxes_2d(q, i, gamma, use_plm, slopes, fluxes):
+    """Compute the fluxes through the longitude faces of one radial shell.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states of the plane, with shape (nlon, nr, 4).
+    i : int
+        Radial index of the shell.
+    gamma : float
+        Adiabatic index.
+    use_plm : bool
+        Whether to use PLM reconstruction.
+    slopes : ndarray
+        Work array, with shape (nlon, 4).
+    fluxes : ndarray
+        Fluxes through the nlon faces, filled in place. Face j lies between
+        longitudes j - 1 and j, and longitude is periodic.
+
+    Returns
+    -------
+    None
+    """
+    nlon = q.shape[0]
+    for j in range(nlon):
+        jm = j - 1 if j > 0 else nlon - 1
+        jp = j + 1 if j < nlon - 1 else 0
+        for k in range(4):
+            if use_plm:
+                slopes[j, k] = _mc_limiter(
+                    q[j, i, k] - q[jm, i, k], q[jp, i, k] - q[j, i, k]
+                )
+            else:
+                slopes[j, k] = 0.0
+
+    for j in range(nlon):
+        jm = j - 1 if j > 0 else nlon - 1
+        rho_l = max(q[jm, i, 0] + 0.5 * slopes[jm, 0], SMALL_RHO)
+        vr_l = q[jm, i, 1] + 0.5 * slopes[jm, 1]
+        p_l = max(q[jm, i, 2] + 0.5 * slopes[jm, 2], SMALL_P)
+        vt_l = q[jm, i, 3] + 0.5 * slopes[jm, 3]
+        rho_r = max(q[j, i, 0] - 0.5 * slopes[j, 0], SMALL_RHO)
+        vr_r = q[j, i, 1] - 0.5 * slopes[j, 1]
+        p_r = max(q[j, i, 2] - 0.5 * slopes[j, 2], SMALL_P)
+        vt_r = q[j, i, 3] - 0.5 * slopes[j, 3]
+        # The tangential velocity is normal to these faces
+        fluxes[j, 0], fluxes[j, 3], fluxes[j, 2], fluxes[j, 1] = _riemann_hllc_2d(
+            rho_l, vt_l, vr_l, p_l, rho_r, vt_r, vr_r, p_r, gamma
+        )
+
+
+@njit(cache=NUMBA_CACHE)
+def _get_dt_2d(U, r, min_dx, inv_arc, gamma, cfl):
+    """Return the CFL-limited time step for the plane.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, with shape (nlon, nr, 4).
+    r : ndarray
+        Cell-centre radii.
+    min_dx : float
+        Smallest radial cell width.
+    inv_arc : ndarray
+        Reciprocal of each shell's cell width in longitude.
+    gamma, cfl : float
+        Adiabatic index and CFL number.
+
+    Returns
+    -------
+    float
+        Stable time step. The radial and longitudinal signal rates are summed, as
+        both directions are updated together.
+    """
+    max_rate = 0.0
+    for j in range(U.shape[0]):
+        for i in range(U.shape[1]):
+            rho = max(U[j, i, 0], SMALL_RHO)
+            vr = U[j, i, 1] / rho
+            vt = U[j, i, 3] / (rho * r[i])
+            eint = (U[j, i, 2] - 0.5 * rho * vr * vr - 0.5 * rho * vt * vt) / rho
+            p = max(rho * eint * (gamma - 1.0), SMALL_P)
+            c = np.sqrt(gamma * p / rho)
+            rate = (abs(vr) + c) / min_dx + (abs(vt) + c) * inv_arc[i]
+            max_rate = max(max_rate, rate)
+
+    if max_rate == 0:
+        return 1.0
+
+    return cfl / max_rate
+
+
+@njit(cache=NUMBA_CACHE)
+def _boundary_state_2d(t, bc_times, bc_v, bc_rho, bc_T, bc):
+    """Interpolate the inner-boundary state of every longitude to a model time.
+
+    Parameters
+    ----------
+    t : float
+        Model time, in s.
+    bc_times : ndarray
+        Boundary sample times, in s.
+    bc_v, bc_rho, bc_T : ndarray
+        Boundary samples in SI units, with shape (nlon, len(bc_times)).
+    bc : ndarray
+        Boundary density, radial velocity and pressure of each longitude, filled in
+        place.
+
+    Returns
+    -------
+    None
+    """
+    n = bc_times.size
+    if n == 1 or t <= bc_times[0]:
+        lower, upper, weight = 0, 0, 0.0
+    elif t >= bc_times[n - 1]:
+        lower, upper, weight = n - 1, n - 1, 0.0
+    else:
+        upper = np.searchsorted(bc_times, t, side="right")
+        lower = upper - 1
+        weight = (t - bc_times[lower]) / (bc_times[upper] - bc_times[lower])
+    for j in range(bc.shape[0]):
+        rho = bc_rho[j, lower] + weight * (bc_rho[j, upper] - bc_rho[j, lower])
+        v = bc_v[j, lower] + weight * (bc_v[j, upper] - bc_v[j, lower])
+        T = bc_T[j, lower] + weight * (bc_T[j, upper] - bc_T[j, lower])
+        bc[j, 0] = rho
+        bc[j, 1] = v
+        bc[j, 2] = rho * K_B_SI * T / M_P_SI
+
+
+@njit(cache=NUMBA_CACHE)
+def _step_euler_2d(
+    U,
+    U_new,
+    bc,
+    r,
+    r_int,
+    A,
+    V,
+    dphi,
+    dt,
+    gamma,
+    use_plm,
+    q,
+    slopes_r,
+    slopes_lon,
+    flux_r,
+    flux_lon,
+):
+    """Take an unsplit Euler step of the plane, including spherical geometry.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, with shape (nlon, nr, 4).
+    U_new : ndarray
+        Conserved states after the step, filled in place.
+    bc : ndarray
+        Inner-boundary density, radial velocity and pressure of each longitude.
+    r, r_int, A, V : ndarray
+        Cell-centre radii, interface radii, interface areas and cell volumes.
+    dphi : float
+        Cell width in longitude, in rad.
+    dt, gamma : float
+        Time step and adiabatic index.
+    use_plm : bool
+        Whether to use PLM reconstruction.
+    q, slopes_r, slopes_lon, flux_r, flux_lon : ndarray
+        Work arrays.
+
+    Returns
+    -------
+    None
+    """
+    nlon = U.shape[0]
+    nr = U.shape[1]
+    _primitives_2d(U, r, gamma, q)
+    for j in range(nlon):
+        _radial_fluxes_2d(q[j], nr, gamma, use_plm, slopes_r, flux_r[j])
+    for i in range(1, nr):
+        _azimuthal_fluxes_2d(q, i, gamma, use_plm, slopes_lon, flux_lon[i])
+
+    for j in range(nlon):
+        jp = j + 1 if j < nlon - 1 else 0
+        for i in range(1, nr):
+            if V[i] <= 0:
+                U_new[j, i, :] = U[j, i, :]
+                continue
+
+            inv_V = 1.0 / V[i]
+            rho = q[j, i, 0]
+            p = q[j, i, 2]
+            vt = q[j, i, 3]
+            # (A[i + 1] - A[i]) / V[i] is 2 / r for a thin shell
+            inv_r = 0.5 * (A[i + 1] - A[i]) * inv_V
+            inv_arc = inv_r / dphi
+
+            d_rho = -(
+                A[i + 1] * flux_r[j, i + 1, 0] - A[i] * flux_r[j, i, 0]
+            ) * inv_V - inv_arc * (flux_lon[i, jp, 0] - flux_lon[i, j, 0])
+
+            # Geometric source terms: pressure and the centrifugal force
+            d_mom = -(A[i + 1] * flux_r[j, i + 1, 1] - A[i] * flux_r[j, i, 1]) * inv_V
+            d_mom += p * (A[i + 1] - A[i]) / V[i]
+            d_mom += rho * vt * vt * inv_r
+            d_mom -= inv_arc * (flux_lon[i, jp, 1] - flux_lon[i, j, 1])
+
+            d_ener = -(
+                A[i + 1] * flux_r[j, i + 1, 2] - A[i] * flux_r[j, i, 2]
+            ) * inv_V - inv_arc * (flux_lon[i, jp, 2] - flux_lon[i, j, 2])
+
+            # Angular momentum has no source term, so it is conserved exactly
+            d_ang = (
+                -(
+                    A[i + 1] * r_int[i + 1] * flux_r[j, i + 1, 3]
+                    - A[i] * r_int[i] * flux_r[j, i, 3]
+                )
+                * inv_V
+                - (flux_lon[i, jp, 3] - flux_lon[i, j, 3]) / dphi
+            )
+
+            U_new[j, i, 0] = U[j, i, 0] + dt * d_rho
+            U_new[j, i, 1] = U[j, i, 1] + dt * d_mom
+            U_new[j, i, 2] = U[j, i, 2] + dt * d_ener
+            U_new[j, i, 3] = U[j, i, 3] + dt * d_ang
+
+            # Reset if unphysical
+            if U_new[j, i, 0] < SMALL_RHO or U_new[j, i, 2] < SMALL_P:
+                U_new[j, i, :] = U[j, i, :]
+
+    _set_boundary_2d(U_new, bc, gamma)
+
+
+@njit(cache=NUMBA_CACHE)
+def _set_boundary_2d(U, bc, gamma):
+    """Set the inner-boundary cells, which have no tangential velocity.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, updated in place.
+    bc : ndarray
+        Inner-boundary density, radial velocity and pressure of each longitude.
+    gamma : float
+        Adiabatic index.
+
+    Returns
+    -------
+    None
+    """
+    for j in range(U.shape[0]):
+        U[j, 0, 0], U[j, 0, 1], U[j, 0, 2] = _prim_to_cons(
+            bc[j, 0], bc[j, 1], bc[j, 2], gamma
+        )
+        U[j, 0, 3] = 0.0
+
+
+@njit(cache=NUMBA_CACHE)
+def _hydro_snapshot_2d(U, r, gamma, row, v_out, rho_out, T_out, vt_out):
+    """Store the plasma state of the plane at one output time.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, with shape (nlon, nr, 4).
+    r : ndarray
+        Cell-centre radii.
+    gamma : float
+        Adiabatic index.
+    row : int
+        Output-time index.
+    v_out, rho_out, T_out, vt_out : ndarray
+        Radial velocity, density, temperature and tangential velocity outputs, with
+        shape (nt, nr, nlon), filled in place.
+
+    Returns
+    -------
+    None
+    """
+    for i in range(U.shape[1]):
+        for j in range(U.shape[0]):
+            rho = max(U[j, i, 0], SMALL_RHO)
+            vr = U[j, i, 1] / rho
+            vt = U[j, i, 3] / (rho * r[i])
+            eint = (U[j, i, 2] - 0.5 * rho * vr * vr - 0.5 * rho * vt * vt) / rho
+            p = max(rho * eint * (gamma - 1.0), SMALL_P)
+            v_out[row, i, j] = vr
+            rho_out[row, i, j] = rho
+            T_out[row, i, j] = p * M_P_SI / (rho * K_B_SI)
+            vt_out[row, i, j] = vt
+
+
+@njit(cache=NUMBA_CACHE, nogil=True)
+def _run_hydro_2d(
+    U,
+    time,
+    t_grid,
+    n_skip,
+    bc_times,
+    bc_v,
+    bc_rho,
+    bc_T,
+    r,
+    r_int,
+    A,
+    V,
+    min_dx,
+    dphi,
+    gamma,
+    cfl,
+    use_plm,
+    rk2,
+    p_r,
+    p_v,
+    p_active,
+    p_injected,
+    p_inj_times,
+    p_rel_times,
+    p_behaviors,
+    p_positive_time,
+    p_start,
+    p_step_times,
+    v_out,
+    rho_out,
+    T_out,
+    vt_out,
+    rec_r,
+    rec_v,
+    rec_t,
+    rec_on,
+):
+    """Advance the plane through every output time.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, with shape (nlon, nr, 4), updated in place.
+    time : float
+        Initial time, in s.
+    t_grid : ndarray
+        Output times, in s.
+    n_skip : int
+        Number of leading output times at which only tracers are recorded.
+    bc_times, bc_v, bc_rho, bc_T : ndarray
+        Inner-boundary sample times, and samples in SI units with shape
+        (nlon, len(bc_times)).
+    r, r_int, A, V : ndarray
+        Cell-centre radii, interface radii, interface areas and cell volumes.
+    min_dx, dphi, gamma, cfl : float
+        Smallest radial cell width, cell width in longitude, adiabatic index and CFL
+        number.
+    use_plm, rk2 : bool
+        PLM reconstruction and RK2 integration switches.
+    p_r, p_v, p_active, p_injected : ndarray
+        Tracer state of every longitude, updated in place.
+    p_inj_times, p_rel_times, p_behaviors, p_positive_time : ndarray
+        Tracer injection and release times and boundary behaviour.
+    p_start : ndarray
+        Index of each longitude's first tracer, with a final entry for the total.
+    p_step_times : ndarray
+        Fixed tracer-update times, in s.
+    v_out, rho_out, T_out, vt_out : ndarray
+        Plasma output at each kept output time, filled in place.
+    rec_r, rec_v, rec_t, rec_on : ndarray
+        Tracer records at each output time, filled in place.
+
+    Returns
+    -------
+    float
+        Final simulation time, in s.
+    """
+    nlon = U.shape[0]
+    nr = U.shape[1]
+    nt = t_grid.size
+    U1 = np.empty_like(U)
+    U2 = np.empty_like(U)
+    q = np.empty((nlon, nr, 4))
+    slopes_r = np.empty((nr, 4))
+    slopes_lon = np.empty((nlon, 4))
+    flux_r = np.empty((nlon, nr + 1, 4))
+    flux_lon = np.zeros((nr, nlon, 4))
+    bc = np.empty((nlon, 3))
+
+    # A single longitude has no neighbours, so no limit from the longitude direction
+    inv_arc = np.zeros(nr)
+    if nlon > 1:
+        for i in range(nr):
+            if V[i] > 0:
+                inv_arc[i] = 0.5 * (A[i + 1] - A[i]) / V[i] / dphi
+
+    p_step_idx = np.searchsorted(p_step_times, time, side="right")
+    previous_particle_time = time
+
+    t_idx = 0
+    if abs(t_grid[0] - time) < 1e-5:
+        if n_skip == 0:
+            _hydro_snapshot_2d(U, r, gamma, 0, v_out, rho_out, T_out, vt_out)
+        _record_particles(time, 0, p_r, p_v, p_active, rec_r, rec_v, rec_t, rec_on)
+        t_idx = 1
+
+    while t_idx < nt:
+        target_time = t_grid[t_idx]
+
+        while time < target_time:
+            dt = _get_dt_2d(U, r, min_dx, inv_arc, gamma, cfl)
+            if time + dt > target_time:
+                dt = target_time - time
+
+            _boundary_state_2d(time + dt, bc_times, bc_v, bc_rho, bc_T, bc)
+
+            if rk2:
+                # Heun's method: average the state with the result of two Euler steps
+                _step_euler_2d(
+                    U,
+                    U1,
+                    bc,
+                    r,
+                    r_int,
+                    A,
+                    V,
+                    dphi,
+                    dt,
+                    gamma,
+                    use_plm,
+                    q,
+                    slopes_r,
+                    slopes_lon,
+                    flux_r,
+                    flux_lon,
+                )
+                _step_euler_2d(
+                    U1,
+                    U2,
+                    bc,
+                    r,
+                    r_int,
+                    A,
+                    V,
+                    dphi,
+                    dt,
+                    gamma,
+                    use_plm,
+                    q,
+                    slopes_r,
+                    slopes_lon,
+                    flux_r,
+                    flux_lon,
+                )
+                for j in range(nlon):
+                    for i in range(nr):
+                        for k in range(4):
+                            U[j, i, k] = 0.5 * (U[j, i, k] + U2[j, i, k])
+                _set_boundary_2d(U, bc, gamma)
+            else:
+                _step_euler_2d(
+                    U,
+                    U1,
+                    bc,
+                    r,
+                    r_int,
+                    A,
+                    V,
+                    dphi,
+                    dt,
+                    gamma,
+                    use_plm,
+                    q,
+                    slopes_r,
+                    slopes_lon,
+                    flux_r,
+                    flux_lon,
+                )
+                U[:, :, :] = U1
+            time += dt
+
+            if (
+                p_r.size
+                and p_step_idx < p_step_times.size
+                and p_step_times[p_step_idx] <= time + 1e-7 * max(1.0, abs(time))
+            ):
+                # Tracers stay on their own longitude and move with its radial velocity
+                next_idx = p_step_idx
+                next_time = previous_particle_time
+                for j in range(nlon):
+                    start = p_start[j]
+                    stop = p_start[j + 1]
+                    if stop == start:
+                        continue
+                    next_idx, next_time = _catch_up_particles_huxt_batch(
+                        p_r[start:stop],
+                        p_v[start:stop],
+                        p_active[start:stop],
+                        p_injected[start:stop],
+                        p_inj_times[start:stop],
+                        p_rel_times[start:stop],
+                        p_behaviors[start:stop],
+                        p_positive_time[start:stop],
+                        U[j],
+                        r,
+                        p_step_times,
+                        p_step_idx,
+                        previous_particle_time,
+                        time,
+                    )
+                p_step_idx = next_idx
+                previous_particle_time = next_time
+
+        if t_idx >= n_skip:
+            _hydro_snapshot_2d(
+                U, r, gamma, t_idx - n_skip, v_out, rho_out, T_out, vt_out
+            )
+        _record_particles(time, t_idx, p_r, p_v, p_active, rec_r, rec_v, rec_t, rec_on)
+        t_idx += 1
+    return time
+
+
+class CompressibleSolver2D(CompressibleSolver):
+    """Solve the Euler equations in radius and longitude with an HLLC flux.
+
+    The domain is the equatorial plane of a spherical grid. The flow expands
+    spherically, with no variation or velocity in latitude, and longitude is
+    periodic. The frame is inertial, so there are no Coriolis or centrifugal forces
+    from the frame and the inner boundary has no tangential velocity. Angular
+    momentum is evolved in place of tangential momentum, which conserves it exactly.
+
+    Parameters
+    ----------
+    r_grid : ndarray
+        Radial cell centres, in m.
+    nlon : int
+        Number of equally spaced longitudes spanning 360 degrees.
+    gamma : float, optional
+        Adiabatic index.
+    cfl : float, optional
+        CFL number, applied to the sum of the radial and longitudinal signal rates.
+        Defaults to 0.4 for PLM and 0.8 for PCM.
+    reconstruction : str, optional
+        ``'pcm'`` or ``'plm'``.
+    time_integration : str, optional
+        ``'euler'`` or ``'rk2'``.
+    """
+
+    def __init__(
+        self,
+        r_grid,
+        nlon,
+        gamma=1.5,
+        cfl=None,
+        reconstruction="plm",
+        time_integration="rk2",
+    ):
+        """Initialise a hydrodynamic solver for the (radius, longitude) plane.
+
+        Parameters
+        ----------
+        r_grid : ndarray
+            Radial cell centres, in m.
+        nlon : int
+            Number of equally spaced longitudes spanning 360 degrees.
+        gamma : float
+            Adiabatic index.
+        cfl : float, optional
+            CFL number; selected from the reconstruction when omitted.
+        reconstruction, time_integration : str
+            Spatial reconstruction and time-integration methods.
+
+        Returns
+        -------
+        None
+        """
+        super().__init__(
+            r_grid,
+            gamma=gamma,
+            cfl=cfl,
+            reconstruction=reconstruction,
+            time_integration=time_integration,
+        )
+        if not isinstance(nlon, (int, np.integer)) or nlon < 1:
+            raise ValueError("nlon must be a positive integer")
+        self.nlon = int(nlon)
+        self.dphi = 2.0 * np.pi / self.nlon
+
+        # State array [rho, rho*vr, E, rho*r*vt] for each longitude
+        self.U = np.zeros((self.nlon, self.nr, 4))
+
+    def _set_initial_conditions(self, rho, v, T, vt):
+        """Initialise the conserved state from primitive fields.
+
+        Parameters
+        ----------
+        rho, v, T, vt : ndarray
+            Density, radial velocity, temperature and tangential velocity in SI
+            units, with shape (nr, nlon).
+
+        Returns
+        -------
+        None
+        """
+        p = np.maximum(rho * K_B_SI * T / M_P_SI, SMALL_P)
+        energy = p / (self.gamma - 1.0) + 0.5 * rho * v**2 + 0.5 * rho * vt**2
+        self.U[:, :, 0] = rho.T
+        self.U[:, :, 1] = (rho * v).T
+        self.U[:, :, 2] = energy.T
+        self.U[:, :, 3] = (rho * self.r[:, None] * vt).T
+
+    def solve(
+        self,
+        t_grid,
+        v_bc,
+        rho_bc,
+        T_bc,
+        bc_times,
+        tracers=None,
+        particle_step_times=None,
+        v_init=None,
+        rho_init=None,
+        T_init=None,
+        vt_init=None,
+        n_skip=0,
+    ):
+        """Advance the plane through the output times.
+
+        Parameters
+        ----------
+        t_grid : array_like
+            Output times, in s.
+        v_bc, rho_bc, T_bc : array_like
+            Inner-boundary radial velocity, density and temperature in SI units,
+            with shape (len(bc_times), nlon).
+        bc_times : array_like
+            Sample times of the boundary conditions, in s.
+        tracers : sequence, optional
+            For each longitude, None or the ``(num_particles, injection_times,
+            release_times, initial_positions)`` mappings of its named tracer groups.
+            Tracers stay on their longitude and move with its radial velocity.
+        particle_step_times : array_like, optional
+            Fixed tracer-update times, in s. Defaults to the output times.
+        v_init, rho_init, T_init : ndarray, optional
+            Initial radial velocity, density and temperature in SI units, with
+            shape (nr, nlon). Without all three, each longitude starts from its
+            boundary state expanding at constant speed.
+        vt_init : ndarray, optional
+            Initial tangential velocity, with shape (nr, nlon). Defaults to zero.
+        n_skip : int, optional
+            Number of leading output times at which only tracers are recorded.
+
+        Returns
+        -------
+        dict
+            Output times and radii; ``'v'``, ``'rho'``, ``'T'`` and ``'vt'`` with
+            shape (len(t_grid) - n_skip, nr, nlon); and ``'particles'``, holding
+            each longitude's tracer trajectories, or None where it has none.
+        """
+        t_grid = np.ascontiguousarray(t_grid, dtype=float)
+        bc_times = np.ascontiguousarray(bc_times, dtype=float)
+        if bc_times.ndim != 1 or np.any(np.diff(bc_times) <= 0):
+            raise ValueError("bc_times must be one-dimensional and strictly increasing")
+        shape = (bc_times.size, self.nlon)
+        boundary = [bc_times]
+        for name, value in (("v_bc", v_bc), ("rho_bc", rho_bc), ("T_bc", T_bc)):
+            value = np.asarray(value, dtype=float)
+            if value.shape != shape:
+                raise ValueError(f"{name} must have shape {shape}")
+            # One contiguous row of samples per longitude
+            boundary.append(np.ascontiguousarray(value.T))
+
+        # Initialize state: use provided fields or power-law scaling
+        plane = (self.nr, self.nlon)
+        if v_init is not None and rho_init is not None and T_init is not None:
+            if vt_init is None:
+                vt_init = np.zeros(plane)
+            fields = [
+                np.asarray(field, dtype=float)
+                for field in (rho_init, v_init, T_init, vt_init)
+            ]
+            if any(field.shape != plane for field in fields):
+                raise ValueError(f"Initial fields must have shape {plane}")
+            self._set_initial_conditions(*fields)
+        else:
+            v0, rho0, T0 = (
+                np.array([np.interp(t_grid[0], bc_times, row) for row in samples])
+                for samples in boundary[1:]
+            )
+            r_ratio = (self.r[0] / self.r)[:, None]
+            alpha = 2 * (self.gamma - 1)
+            self._set_initial_conditions(
+                rho0 * r_ratio**2,
+                v0 * np.ones(plane),
+                T0 * r_ratio**alpha,
+                np.zeros(plane),
+            )
+        self.time = t_grid[0]
+
+        # Pack each longitude's tracers one after another in flat arrays
+        packed = []
+        groups = []
+        p_start = np.zeros(self.nlon + 1, dtype=np.int64)
+        for j in range(self.nlon):
+            spec = tracers[j] if tracers is not None else None
+            arrays, lon_groups = _pack_tracers(
+                self.r, self.U[j, :, 1] / self.U[j, :, 0], *(spec or (None,) * 4)
+            )
+            packed.append(arrays)
+            groups.append(lon_groups)
+            p_start[j + 1] = p_start[j] + arrays[0].size
+        particles = tuple(np.concatenate(parts) for parts in zip(*packed, strict=True))
+        if particle_step_times is None:
+            particle_step_times = t_grid
+
+        nt = len(t_grid)
+        n_tracers = int(p_start[-1])
+        plasma = tuple(np.zeros((nt - n_skip, *plane)) for _ in range(4))
+        records = (
+            np.full((n_tracers, nt), np.nan),
+            np.full((n_tracers, nt), np.nan),
+            np.full((n_tracers, nt), np.nan),
+            np.zeros((n_tracers, nt), dtype=bool),
+        )
+        self.time = _run_hydro_2d(
+            self.U,
+            self.time,
+            t_grid,
+            n_skip,
+            *boundary,
+            self.r,
+            self.r_int,
+            self.A,
+            self.V,
+            self.min_dx,
+            self.dphi,
+            self.gamma,
+            self.cfl,
+            self.reconstruction == "plm",
+            self.time_integration == "rk2",
+            *particles,
+            p_start,
+            np.ascontiguousarray(particle_step_times, dtype=float),
+            *plasma,
+            *records,
+        )
+
+        tracer_results = [None] * self.nlon
+        for j, lon_groups in enumerate(groups):
+            if lon_groups:
+                span = slice(p_start[j], p_start[j + 1])
+                _unpack_tracers(
+                    lon_groups,
+                    *(record[span] for record in records),
+                    particles[2][span],
+                    particles[3][span],
+                )
+                tracer_results[j] = {"groups": lon_groups}
+
+        v_out, rho_out, T_out, vt_out = plasma
+        return {
+            "t": t_grid[n_skip:],
+            "r": self.r,
+            "v": v_out,
+            "rho": rho_out,
+            "T": T_out,
+            "vt": vt_out,
+            "particles": tracer_results,
+            "solver_info": {
+                "reconstruction": self.reconstruction,
+                "time_integration": self.time_integration,
+            },
+        }
 
 
 def create_solver(
@@ -1581,7 +2593,8 @@ def list_available_methods():
 SURF names:
   hydro      HLLC + PLM + RK2       mhd      HLL + PLM + RK2
   hydro-pcm  HLLC + PCM + Euler     mhd-pcm  HLL + PCM + Euler
-  hydro variants also accept the -pui suffix.
+  hydro-2d   HLLC + PLM + RK2, with the longitudes solved together
+  hydro and hydro-pcm also accept the -pui suffix.
     
 create_solver() methods:
   hllc[-{pcm|plm}[-{euler|rk2}]]

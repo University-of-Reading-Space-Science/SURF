@@ -26,6 +26,7 @@ import pytest
 import surf.surf as s
 import surf.surf_analysis as sa
 import surf.surf_inputs as sin
+import surf.surf_solvers as ss
 from astropy import units as u
 from astropy.utils import iers
 
@@ -50,6 +51,13 @@ V_BOUNDARY = (430 + 110 * np.sin(_LONS) + 40 * np.cos(3 * _LONS)) * (u.km / u.s)
 B_BOUNDARY = np.sign(np.cos(_LONS + 0.4))
 STREAK_CARR = np.deg2rad([30.0, 150.0, 270.0]) * u.rad
 MHD_BOUNDARY = {"br": 10 * u.nT, "bt": -20 * u.nT, "bn": 5 * u.nT}
+# The 2D solver needs every longitude and an inertial frame. A coarse grid keeps it quick.
+HYDRO_2D = {
+    "solver": "hydro-2d",
+    "frame": "sidereal",
+    "nlon": 32,
+    "v_boundary": V_BOUNDARY[::4],
+}
 
 
 @pytest.fixture(autouse=True)
@@ -370,7 +378,7 @@ def test_parallel_solve_matches_serial():
     )
 
 
-@pytest.mark.parametrize("solver", ["huxt", "hydro"])
+@pytest.mark.parametrize("solver", ["huxt", "hydro", "hydro-2d"])
 def test_save_and_load_round_trip(solver, tmp_path):
     cme_list = make_cmes()
     cme_list[0].cme_density = 300 / u.cm**3
@@ -379,6 +387,9 @@ def test_save_and_load_round_trip(solver, tmp_path):
         model = _model(
             b_boundary=B_BOUNDARY, lon_start=330 * u.deg, lon_stop=30 * u.deg
         )
+        model.solve(cme_list, streak_carr=STREAK_CARR)
+    elif solver == "hydro-2d":
+        model = _model(b_boundary=B_BOUNDARY[::4], **HYDRO_2D)
         model.solve(cme_list, streak_carr=STREAK_CARR)
     else:
         model = _model(solver="hydro", lon_out=0 * u.deg)
@@ -401,6 +412,8 @@ def test_save_and_load_round_trip(solver, tmp_path):
     if model.compressible:
         np.testing.assert_array_equal(loaded.rho_grid.value, model.rho_grid.value)
         np.testing.assert_array_equal(loaded.temp_grid.value, model.temp_grid.value)
+    if model.solver_2d:
+        np.testing.assert_array_equal(loaded.vt_grid.value, model.vt_grid.value)
     if model.track_b:
         np.testing.assert_array_equal(loaded.b_grid, model.b_grid)
         np.testing.assert_array_equal(
@@ -461,8 +474,9 @@ def test_save_and_load_round_trip(solver, tmp_path):
             },
             1 * u.day,
         ),
+        (HYDRO_2D, 1 * u.day),
     ],
-    ids=["huxt", "huxt-uneven-chunks", "hydro", "mhd"],
+    ids=["huxt", "huxt-uneven-chunks", "hydro", "mhd", "hydro-2d"],
 )
 def test_chunked_solve_matches_single_solve(settings, chunk_simtime):
     """Splitting a run into chunks reproduces a single solve() to rounding error."""
@@ -482,6 +496,8 @@ def test_chunked_solve_matches_single_solve(settings, chunk_simtime):
         fields += ["rho_grid", "temp_grid"]
     if single.mhd:
         fields += ["br_grid", "bt_grid", "bn_grid"]
+    if single.solver_2d:
+        fields += ["vt_grid"]
     if single.track_b:
         fields += ["b_grid", "hcs_particles_r"]
     if single.track_streak:
@@ -497,6 +513,164 @@ def test_chunked_solve_matches_single_solve(settings, chunk_simtime):
             rtol=1e-9,
             equal_nan=True,
         )
+
+
+# ----------------------------------------------------------------------------
+# Verification of the 2D (radius, longitude) hydro solver
+# ----------------------------------------------------------------------------
+
+
+def _pulse_inputs(shape):
+    """Return a radial grid, output times and a pulsed inner boundary, in SI units.
+
+    The boundary speed, density and temperature all rise and fall around t = 1 day.
+    ``shape`` is the size of the pulse at each longitude.
+    """
+    r = np.arange(30.0, 150.1, 1.5) * 6.957e8
+    bc_times = np.linspace(0.0, 3 * 86400.0, 200)
+    t_out = np.linspace(0.5 * 86400.0, 2.5 * 86400.0, 5)
+    pulse = np.exp(-(((bc_times - 86400.0) / 2e4) ** 2))[:, None] * np.asarray(shape)
+    v_bc = 4e5 * (1 + 1.5 * pulse)
+    rho_bc = 5e-19 * (1 + 3 * pulse)
+    T_bc = 1e6 * (1 + 2 * pulse)
+    return r, t_out, v_bc, rho_bc, T_bc, bc_times
+
+
+def _solve_plane(shape):
+    """Run the 2D solver for a boundary pulse of the given shape in longitude."""
+    r, *inputs = _pulse_inputs(shape)
+    return ss.CompressibleSolver2D(r, len(shape), cfl=0.7).solve(*inputs)
+
+
+def test_hydro_2d_with_one_longitude_matches_the_1d_solver():
+    """A single longitude has no neighbours, leaving the 1D solver's equations."""
+    r, t_out, v_bc, rho_bc, T_bc, bc_times = _pulse_inputs([1.0])
+    plane = ss.CompressibleSolver2D(r, 1, cfl=0.7).solve(
+        t_out, v_bc, rho_bc, T_bc, bc_times
+    )
+    radial = ss.CompressibleSolver(r, cfl=0.7, time_integration="rk2").solve(
+        t_out, v_bc[:, 0], rho_bc[:, 0], T_bc[:, 0], bc_times=bc_times
+    )
+    for key in ("v", "rho", "T"):
+        np.testing.assert_allclose(plane[key][:, :, 0], radial[key], rtol=1e-9)
+    assert not plane["vt"].any()
+
+
+def test_hydro_2d_uniform_wind_matches_hydro():
+    """With no structure in longitude there is no flow between longitudes."""
+    settings = {
+        "v_boundary": np.full(16, 400.0) * (u.km / u.s),
+        "nlon": 16,
+        "simtime": 1 * u.day,
+    }
+    plane = _model(solver="hydro-2d", frame="sidereal", **settings)
+    plane.solve([])
+    radial = _model(solver="hydro", lon_out=0 * u.deg, **settings)
+    radial.solve([])
+
+    assert not plane.vt_grid.value.any()
+    for name in ("v_grid", "rho_grid", "temp_grid"):
+        grid = getattr(plane, name).value
+        assert np.ptp(grid, axis=2).max() == 0
+        np.testing.assert_allclose(
+            grid[:, :, 0], getattr(radial, name).value[:, :, 0], rtol=1e-9
+        )
+
+
+def test_hydro_2d_step_conserves_mass_energy_and_angular_momentum():
+    """These change only by what crosses the inner and outer radial boundaries."""
+    rng = np.random.default_rng(1)
+    r = np.arange(30.0, 100.1, 1.5) * 6.957e8
+    nlon, nr = 12, r.size
+    solver = ss.CompressibleSolver2D(r, nlon)
+    lon = (np.arange(nlon) + 0.5) * solver.dphi
+    noise = 0.05 * rng.standard_normal((nr, nlon))
+    rho = 5e-19 * (r[0] / r[:, None]) ** 2 * (1 + 0.3 * np.sin(lon) + noise)
+    v = 4e5 * (1 + 0.2 * np.cos(2 * lon)) * np.ones((nr, 1))
+    T = 1e6 * (r[0] / r[:, None]) * (1 + 0.2 * np.sin(lon + 1))
+    vt = 3e4 * np.sin(3 * lon) * np.ones((nr, 1))
+    solver._set_initial_conditions(rho, v, T, vt)
+
+    U = solver.U.copy()
+    U_new = np.empty_like(U)
+    bc = np.column_stack([rho[0], v[0], rho[0] * ss.K_B_SI * T[0] / ss.M_P_SI])
+    flux_r = np.empty((nlon, nr + 1, 4))
+    dt = 50.0
+    ss._step_euler_2d(
+        U,
+        U_new,
+        bc,
+        r,
+        solver.r_int,
+        solver.A,
+        solver.V,
+        solver.dphi,
+        dt,
+        solver.gamma,
+        True,
+        np.empty((nlon, nr, 4)),
+        np.empty((nr, 4)),
+        np.empty((nlon, 4)),
+        flux_r,
+        np.zeros((nr, nlon, 4)),
+    )
+
+    # Cell 0 holds the boundary state, so the budget is for the cells beyond it.
+    # Angular momentum crosses a radial face with the lever arm of that face.
+    for k, arm in ((0, 1.0), (2, 1.0), (3, solver.r_int)):
+        through = solver.A * arm * flux_r[:, :, k]
+        gained = ((U_new[:, 1:, k] - U[:, 1:, k]) * solver.V[1:]).sum() / dt
+        np.testing.assert_allclose(
+            gained,
+            (through[:, 1] - through[:, nr]).sum(),
+            rtol=0,
+            atol=1e-11 * nlon * np.abs(through).max(),
+        )
+
+
+def test_hydro_2d_solution_rotates_with_its_boundary():
+    """Longitude is periodic, so shifting the boundary shifts the whole solution."""
+    shape = np.zeros(12)
+    shape[[4, 5, 6]] = [0.5, 1.0, 0.5]
+    original = _solve_plane(shape)
+    shifted = _solve_plane(np.roll(shape, 7))  # the pulse now straddles longitude 0
+    for key in ("v", "rho", "T", "vt"):
+        np.testing.assert_array_equal(shifted[key], np.roll(original[key], 7, axis=2))
+
+
+def test_hydro_2d_pulse_spreads_evenly_into_neighbouring_longitudes():
+    """A pulse drives flow away from itself, with mirror symmetry about its centre."""
+    shape = np.zeros(12)
+    shape[[4, 5, 6]] = [0.5, 1.0, 0.5]
+    pulse = _solve_plane(shape)
+    quiet = _solve_plane(np.zeros(12))
+
+    mirror = (10 - np.arange(12)) % 12  # reflection about longitude 5
+    for key in ("v", "rho", "T"):
+        np.testing.assert_allclose(pulse[key][:, :, mirror], pulse[key], rtol=1e-9)
+    vt = pulse["vt"]
+    np.testing.assert_allclose(vt[:, :, mirror], -vt, atol=1e-9 * np.abs(vt).max())
+
+    # Longitudes 3 and 7 have a quiet boundary. The 1D solvers would leave them
+    # undisturbed, but here the pulse pushes plasma into them.
+    assert vt[:, :, 7].max() > 1e4
+    assert vt[:, :, 3].min() < -1e4
+    assert np.abs(pulse["rho"][:, :, 7] / quiet["rho"][:, :, 7] - 1).max() > 0.1
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"frame": "synodic"},
+        {"lon_out": 0 * u.deg},
+        {"lon_start": 300 * u.deg, "lon_stop": 60 * u.deg},
+        {"latitude": 10 * u.deg},
+    ],
+    ids=["synodic-frame", "single-longitude", "wedge", "off-equator"],
+)
+def test_hydro_2d_rejects_configurations_it_does_not_support(settings):
+    with pytest.raises(ValueError, match="hydro-2d"):
+        _model(**{**HYDRO_2D, **settings})
 
 
 # ----------------------------------------------------------------------------
@@ -578,6 +752,7 @@ def test_solve_clears_all_restart_state():
         "_hcs_count_init",
         "_streak_r_init",
         "_mhd_init",
+        "_vt_init",
     ):
         assert getattr(model, attr) is None, attr
 
