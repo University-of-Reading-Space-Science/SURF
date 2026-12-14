@@ -1,7 +1,7 @@
 """One-dimensional spherical hydrodynamic solvers for SURF."""
 
 import numpy as np
-from numba import njit
+from numba import njit, prange
 
 from surf.surf import surf_constants
 
@@ -3151,7 +3151,7 @@ def _riemann_hllc_3d(
     )
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, parallel=True)
 def _primitives_3d(U, r, cos_lat, gamma, q):
     """Convert the conserved states of the volume to primitive variables.
 
@@ -3170,7 +3170,7 @@ def _primitives_3d(U, r, cos_lat, gamma, q):
     -------
     None
     """
-    for j in range(U.shape[0]):
+    for j in prange(U.shape[0]):
         for k in range(U.shape[1]):
             for i in range(U.shape[2]):
                 rho = max(U[j, k, i, 0], SMALL_RHO)
@@ -3357,7 +3357,7 @@ def _angular_fluxes_3d(q, normal, low, high, gamma, use_plm, shocks, slopes, flu
             )
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, parallel=True)
 def _get_dt_3d(q, min_dx, inv_arc, inv_lat, gamma, cfl):
     """Return the CFL-limited time step for the volume.
 
@@ -3379,15 +3379,17 @@ def _get_dt_3d(q, min_dx, inv_arc, inv_lat, gamma, cfl):
         Stable time step. The signal rates of the three directions are summed, as
         they are updated together.
     """
-    max_rate = 0.0
-    for j in range(q.shape[0]):
+    # The largest rate of each longitude, so that the longitudes can run in parallel
+    rates = np.zeros(q.shape[0])
+    for j in prange(q.shape[0]):
         for k in range(q.shape[1]):
             for i in range(q.shape[2]):
                 c = np.sqrt(gamma * q[j, k, i, 2] / q[j, k, i, 0])
                 rate = (abs(q[j, k, i, 1]) + c) / min_dx
                 rate += (abs(q[j, k, i, 3]) + c) * inv_arc[k, i]
                 rate += (abs(q[j, k, i, 4]) + c) * inv_lat[k, i]
-                max_rate = max(max_rate, rate)
+                rates[j] = max(rates[j], rate)
+    max_rate = rates.max()
 
     if max_rate == 0:
         return 1.0
@@ -3422,7 +3424,7 @@ def _set_boundary_3d(U, bc, gamma):
             U[j, k, 0, 4] = 0.0
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, parallel=True)
 def _step_euler_3d(
     U,
     U_new,
@@ -3445,7 +3447,6 @@ def _step_euler_3d(
     above,
     q,
     shocks,
-    slopes,
     flux_r,
     flux_lon,
     flux_lat,
@@ -3478,7 +3479,7 @@ def _step_euler_3d(
         open side.
     q : ndarray
         Primitive states of U, as from :func:`_primitives_3d`.
-    shocks, slopes, flux_r, flux_lon, flux_lat : ndarray
+    shocks, flux_r, flux_lon, flux_lat : ndarray
         Work arrays.
 
     Returns
@@ -3488,11 +3489,14 @@ def _step_euler_3d(
     nlon = U.shape[0]
     nlat = U.shape[1]
     nr = U.shape[2]
-    for j in range(nlon):
+    # The loops over longitude or latitude run in parallel, each with its own slopes
+    for j in prange(nlon):
+        slopes = np.empty((nr, 5))
         for k in range(nlat):
             _radial_fluxes_3d(q[j, k], gamma, use_plm, slopes, flux_r[j, k])
             _flag_radial_shocks(q[j, k], shocks[j, k])
-    for k in range(nlat):
+    for k in prange(nlat):
+        slopes = np.empty((nlon, 5))
         for i in range(1, nr):
             _angular_fluxes_3d(
                 q[:, k, i, :],
@@ -3505,7 +3509,8 @@ def _step_euler_3d(
                 slopes,
                 flux_lon[k, i],
             )
-    for j in range(nlon):
+    for j in prange(nlon):
+        slopes = np.empty((nlat, 5))
         for i in range(1, nr):
             _angular_fluxes_3d(
                 q[j, :, i, :],
@@ -3519,7 +3524,8 @@ def _step_euler_3d(
                 flux_lat[j, i],
             )
 
-    for j in range(nlon):
+    for j_ in prange(nlon):
+        j = np.int64(j_)
         # Face on the high side of this longitude
         jp = right[j] if right[j] >= 0 else nlon + j
         for k in range(nlat):
@@ -3672,7 +3678,6 @@ def _run_hydro_3d(
     U1 = np.empty_like(U)
     U2 = np.empty_like(U)
     q = np.empty_like(U)
-    slopes = np.empty((max(nr, nlon, nlat), 5))
     flux_r = np.empty((nlon, nlat, nr + 1, 5))
     flux_lon = np.zeros((nlat, nr, 2 * nlon, 5))
     flux_lat = np.zeros((nlon, nr, 2 * nlat, 5))
@@ -3748,7 +3753,6 @@ def _run_hydro_3d(
                 above,
                 q,
                 shocks,
-                slopes,
                 flux_r,
                 flux_lon,
                 flux_lat,
@@ -3778,7 +3782,6 @@ def _run_hydro_3d(
                     above,
                     q,
                     shocks,
-                    slopes,
                     flux_r,
                     flux_lon,
                     flux_lat,
@@ -3814,7 +3817,8 @@ class CompressibleSolver3D(CompressibleSolver):
 
     The longitudes behave as in :class:`CompressibleSolver2D`. The latitudes cover a
     limited range that stops short of the poles, with open boundaries at its south
-    and north sides.
+    and north sides. The loops over the volume run on all the cores that Numba may
+    use.
 
     Parameters
     ----------
@@ -4178,6 +4182,8 @@ SURF names:
   hydro-2d   HLLC + PLM + RK2, with the longitudes solved together
   hydro-3d   HLLC + PLM + RK2, with the longitudes and latitudes solved together
   mhd-2d     HLL + PLM + RK2 and constrained transport, with the longitudes solved together
+  mhd-3d     HLL + PLM + RK2 and constrained transport, with the longitudes and latitudes
+             solved together
   hydro and hydro-pcm also accept the -pui suffix.
     
 create_solver() methods:

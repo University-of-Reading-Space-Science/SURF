@@ -965,7 +965,6 @@ def _step_volume(solver, rho, v, p, vt, vn, dt):
         solver.above,
         q,
         np.zeros((nlon, nlat, nr), dtype=bool),
-        np.empty((max(nlon, nlat, nr), 5)),
         flux_r,
         np.zeros((nlat, nr, 2 * nlon, 5)),
         np.zeros((nlon, nr, 2 * nlat, 5)),

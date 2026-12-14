@@ -5,11 +5,12 @@ In the one-dimensional radial solver, radial magnetic flux is fixed by
 units.
 
 The two-dimensional solver, for radius and longitude in the solar equatorial plane,
-solves for all three components of the velocity and of the magnetic field.
+solves for all three components of the velocity and of the magnetic field. The
+three-dimensional solver adds latitude, and runs on all the cores that Numba may use.
 """
 
 import numpy as np
-from numba import njit
+from numba import njit, prange
 
 from surf.surf_solvers import (
     K_B_SI,
@@ -19,6 +20,7 @@ from surf.surf_solvers import (
     SMALL_RHO,
     CompressibleSolver,
     CompressibleSolver2D,
+    CompressibleSolver3D,
     _catch_up_particles_huxt_batch,
     _eval_boundary,
     _mc_limiter,
@@ -253,6 +255,94 @@ def gold_hoyle_boundary(cme_params, times, lon_corners, lon_centres):
             drop = (field**2 + plane2 - tension) / (2 * MU0)
             pressure += np.where(inside, drop, 0.0)
     return psi, bn, pressure
+
+
+def gold_hoyle_volume(cme_params, times, lon, lat):
+    """Return the Gold-Hoyle flux ropes of cone CMEs for the three-dimensional solver.
+
+    Each rope fills the sphere of its cone as the CME passes through the inner boundary,
+    as for :func:`gold_hoyle_boundary`, but in three dimensions: its axis lies
+    perpendicular to the direction of the CME, at the tilt angle from east towards
+    north, and the whole of its field is kept. Over the outer half of the radius of the
+    sphere, the field falls smoothly to zero and closes on itself. Gold-Hoyle ropes are
+    force free, so a rope that is to be in balance with the plasma of its CME needs the
+    same drop in gas pressure throughout, B0**2 / (2 mu0 (1 + tau**2)), scaled down
+    with its potential in the outer half.
+
+    Parameters
+    ----------
+    cme_params : ndarray
+        Parameters of the CMEs, one row each, as from ConeCME.parameter_array.
+    times : ndarray
+        Model times, in s.
+    lon, lat : ndarray
+        Longitudes and latitudes of the cell centres on the boundary, in rad, in the
+        frame of the model.
+
+    Returns
+    -------
+    ropes : ndarray
+        The ropes, one row each, as :class:`MHDSolver3D` takes them.
+    field : ndarray
+        Upper bound on the strength of the field of the ropes at the cell centres, in
+        T, with shape (len(times), len(lat), len(lon)): the axial field on the axis,
+        inside the sphere.
+    pressure : ndarray
+        Drop in gas pressure that balances the ropes, in Pa, with the same shape.
+    """
+    times = np.asarray(times, dtype=float)[:, None, None]
+    lon = np.asarray(lon, dtype=float)[None, None, :]
+    lat = np.asarray(lat, dtype=float)[None, :, None]
+    shape = (times.shape[0], lat.shape[1], lon.shape[2])
+    field = np.zeros(shape)
+    pressure = np.zeros(shape)
+    ropes = []
+    for cme in np.atleast_2d(cme_params):
+        b0, tilt, handedness, twist = cme[15], cme[16], cme[17], cme[18]
+        if b0 == 0:
+            continue
+        r0 = cme[5] * 1e3
+        radius = cme[6] * 1e3
+        thickness = cme[7] * 1e3
+        if cme[10]:
+            speed = (2 * radius + thickness) / cme[11]
+        else:
+            speed = cme[4] * 1e3
+        ropes.append(
+            [cme[0], cme[1], cme[2], radius, thickness, speed, r0, b0, tilt, handedness]
+            + [twist]
+        )
+        height = speed * (times - cme[0])
+        ahead = np.where(
+            height < radius,
+            radius - height,
+            np.where(height <= radius + thickness, 0.0, radius + thickness - height),
+        )
+        passing = (height >= 0) & (height <= 2 * radius + thickness)
+        # Offsets of the boundary from the centre of the sphere, across the cone towards
+        # the east and north, and along it
+        along = np.cos(lat) * np.cos(cme[2]) * np.cos(lon - cme[1])
+        along += np.sin(lat) * np.sin(cme[2])
+        ahead_of = along > 0
+        along = np.where(ahead_of, along, 1.0)
+        east = np.cos(lat) * np.sin(lon - cme[1]) / along
+        north = (
+            np.sin(lat) * np.cos(cme[2])
+            - np.cos(lat) * np.sin(cme[2]) * np.cos(lon - cme[1])
+        ) / along
+        qe = r0 * east / radius
+        qn = r0 * north / radius
+        qd = ahead / radius
+        size = np.sqrt(qd**2 + qe**2 + qn**2)
+        weight = np.where(
+            size <= 0.5, 1.0, 0.5 * (1 + np.cos(np.pi * (size - 0.5) / 0.5))
+        )
+        inside = passing & ahead_of & (size < 1.0)
+        field += np.where(inside, abs(b0), 0.0)
+        if cme[19]:
+            drop = (weight * b0) ** 2 / (2 * MU0 * (1 + twist**2))
+            pressure += np.where(inside, drop, 0.0)
+    return np.array(ropes).reshape(-1, 11), field, pressure
 
 
 # Pointwise MHD kernels. States are tuples (rho, rho*vr, E, Bt, Bn) for conserved
@@ -2781,6 +2871,1869 @@ class MHDSolver2D(CompressibleSolver2D):
         for k, name in enumerate(("v", "rho", "T", "vt", "vn", "br", "bt", "bn")):
             results[name] = out[k]
         results["particles"] = tracer_results
+        results["solver_info"] = {
+            "reconstruction": self.reconstruction,
+            "time_integration": self.time_integration,
+        }
+        return results
+
+
+# Three-dimensional (radius, longitude, latitude) solver
+#
+# Cell states are [rho, rho*vr, E, rho*r*cos(lat)*vt, rho*r*vn], and the primitive
+# states are as in the plane, [rho, vr, p, vt, vn, Bn, Br, Bt]. Br is held on the radial
+# faces of the cells, Bt on their longitude faces and Bn on their latitude faces. They
+# are advanced by constrained transport, from the electric field along the edges of
+# the cells. The fluxes through radial and longitude faces are ordered as in the plane.
+# Those through latitude faces are [mass, radial momentum, energy, t momentum,
+# n momentum, flux of Br, flux of Bt].
+#
+# Edge fields are held as en[f, k, i] along n, at longitude face f and radial face i,
+# et[j, g, i] along t, at latitude face g and radial face i, and er[f, g, i] along r,
+# at longitude face f and latitude face g. Longitude faces are numbered as in the
+# plane, and latitude face g lies on the south side of latitude k = g.
+
+
+@njit(cache=NUMBA_CACHE)
+def _upwind_edge(
+    e_alo, e_ahi, m_alo, m_ahi, e_bl, e_bh, m_bl, m_bh, c_llo, c_hlo, c_lhi, c_hhi
+):
+    """Return the electric field along an edge, upwinded as in Gardiner & Stone (2005).
+
+    The edge lies between cells l and h in a direction a, and lo and hi in a direction
+    b. The faces normal to a lie in cells lo and hi, and those normal to b in cells l
+    and h.
+
+    Parameters
+    ----------
+    e_alo, e_ahi : float
+        Electric field on the faces normal to a, in cells lo and hi.
+    m_alo, m_ahi : float
+        Mass flux through those faces.
+    e_bl, e_bh : float
+        Electric field on the faces normal to b, in cells l and h.
+    m_bl, m_bh : float
+        Mass flux through those faces.
+    c_llo, c_hlo, c_lhi, c_hhi : float
+        Electric field at the centres of the four cells.
+
+    Returns
+    -------
+    float
+        Electric field along the edge.
+    """
+    field = e_alo + e_ahi + e_bl + e_bh
+    # Gradients along a, from the cells upwind along b
+    if m_bl > 0.0:
+        field += e_alo - c_llo
+    elif m_bl < 0.0:
+        field += e_ahi - c_lhi
+    else:
+        field += 0.5 * (e_alo - c_llo + e_ahi - c_lhi)
+    if m_bh > 0.0:
+        field += e_alo - c_hlo
+    elif m_bh < 0.0:
+        field += e_ahi - c_hhi
+    else:
+        field += 0.5 * (e_alo - c_hlo + e_ahi - c_hhi)
+    # Gradients along b, from the cells upwind along a
+    if m_alo > 0.0:
+        field += e_bl - c_llo
+    elif m_alo < 0.0:
+        field += e_bh - c_hlo
+    else:
+        field += 0.5 * (e_bl - c_llo + e_bh - c_hlo)
+    if m_ahi > 0.0:
+        field += e_bl - c_lhi
+    elif m_ahi < 0.0:
+        field += e_bh - c_hhi
+    else:
+        field += 0.5 * (e_bl - c_lhi + e_bh - c_hhi)
+    return 0.25 * field
+
+
+@njit(cache=NUMBA_CACHE, parallel=True)
+def _primitives_mhd_3d(U, br_f, bt_f, bn_f, r, r_int, cos_lat, right, gamma, q):
+    """Convert the conserved states and face fields of the volume to primitive variables.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, with shape (nlon, nlat, nr, 5).
+    br_f, bt_f, bn_f : ndarray
+        Br on the radial faces, with shape (nlon, nlat, nr + 1), Bt on the longitude
+        faces, with shape (2 * nlon, nlat, nr), and Bn on the latitude faces, with
+        shape (nlon, nlat + 1, nr).
+    r, r_int : ndarray
+        Cell-centre and interface radii.
+    cos_lat : ndarray
+        Cosine of the latitude of each cell centre.
+    right : ndarray
+        Index of the cell on the right of every longitude, or -1 at an open side.
+    gamma : float
+        Adiabatic index.
+    q : ndarray
+        Primitive states, with shape (nlon, nlat, nr, 8), filled in place.
+
+    Returns
+    -------
+    None
+    """
+    nlon = U.shape[0]
+    for j_ in prange(nlon):
+        j = np.int64(j_)
+        jp = right[j] if right[j] >= 0 else nlon + j
+        for k in range(U.shape[1]):
+            for i in range(U.shape[2]):
+                rho = max(U[j, k, i, 0], SMALL_RHO)
+                vr = U[j, k, i, 1] / rho
+                vt = U[j, k, i, 3] / (rho * r[i] * cos_lat[k])
+                vn = U[j, k, i, 4] / (rho * r[i])
+                lo = r_int[i]
+                hi = r_int[i + 1]
+                br = 0.5 * (lo * lo * br_f[j, k, i] + hi * hi * br_f[j, k, i + 1])
+                br /= r[i] * r[i]
+                bt = 0.5 * (bt_f[j, k, i] + bt_f[jp, k, i])
+                bn = 0.5 * (bn_f[j, k, i] + bn_f[j, k + 1, i])
+                kinetic = 0.5 * rho * (vr * vr + vt * vt + vn * vn)
+                magnetic = (br * br + bt * bt + bn * bn) / (2.0 * MU0)
+                q[j, k, i, 0] = rho
+                q[j, k, i, 1] = vr
+                q[j, k, i, 2] = max(
+                    (gamma - 1.0) * (U[j, k, i, 2] - kinetic - magnetic), SMALL_P
+                )
+                q[j, k, i, 3] = vt
+                q[j, k, i, 4] = vn
+                q[j, k, i, 5] = bn
+                q[j, k, i, 6] = br
+                q[j, k, i, 7] = bt
+
+
+@njit(cache=NUMBA_CACHE)
+def _latitude_fluxes_mhd_3d(q, bn_f, gamma, use_plm, slopes, fluxes):
+    """Compute the fluxes through the latitude faces along a line of cells.
+
+    Both ends of the line are open: the state beyond them is that of the end cell.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states along the line, with shape (nlat, 8).
+    bn_f : ndarray
+        Bn on the nlat + 1 latitude faces of the line.
+    gamma : float
+        Adiabatic index.
+    use_plm : bool
+        Whether to use PLM reconstruction.
+    slopes : ndarray
+        Work array, with shape (nlat, 8).
+    fluxes : ndarray
+        Fluxes through the latitude faces, with shape (nlat + 1, 7), filled in place.
+
+    Returns
+    -------
+    None
+    """
+    nlat = q.shape[0]
+    for k in range(nlat):
+        for m in range(8):
+            if use_plm and 0 < k < nlat - 1:
+                slopes[k, m] = _mc_limiter(q[k, m] - q[k - 1, m], q[k + 1, m] - q[k, m])
+            else:
+                slopes[k, m] = 0.0
+    for g in range(nlat + 1):
+        lo = max(g - 1, 0)
+        hi = min(g, nlat - 1)
+        wl = 0.5 if g > 0 else -0.5
+        wh = 0.5 if g < nlat else -0.5
+        rho_l = max(q[lo, 0] + wl * slopes[lo, 0], SMALL_RHO)
+        p_l = max(q[lo, 2] + wl * slopes[lo, 2], SMALL_P)
+        rho_r = max(q[hi, 0] - wh * slopes[hi, 0], SMALL_RHO)
+        p_r = max(q[hi, 2] - wh * slopes[hi, 2], SMALL_P)
+        # Along n, the directions that follow are r and t
+        (
+            fluxes[g, 0],
+            fluxes[g, 4],
+            fluxes[g, 1],
+            fluxes[g, 3],
+            fluxes[g, 2],
+            fluxes[g, 5],
+            fluxes[g, 6],
+        ) = _hll_flux_2d(
+            rho_l,
+            q[lo, 4] + wl * slopes[lo, 4],
+            q[lo, 1] + wl * slopes[lo, 1],
+            q[lo, 3] + wl * slopes[lo, 3],
+            p_l,
+            q[lo, 6] + wl * slopes[lo, 6],
+            q[lo, 7] + wl * slopes[lo, 7],
+            rho_r,
+            q[hi, 4] - wh * slopes[hi, 4],
+            q[hi, 1] - wh * slopes[hi, 1],
+            q[hi, 3] - wh * slopes[hi, 3],
+            p_r,
+            q[hi, 6] - wh * slopes[hi, 6],
+            q[hi, 7] - wh * slopes[hi, 7],
+            bn_f[g],
+            gamma,
+        )
+
+
+@njit(cache=NUMBA_CACHE, parallel=True)
+def _fluxes_mhd_3d(
+    q, br_f, bt_f, bn_f, gamma, use_plm, left, right, flux_r, flux_lon, flux_lat
+):
+    """Compute the fluxes through every face of the volume.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states, with shape (nlon, nlat, nr, 8).
+    br_f, bt_f, bn_f : ndarray
+        Br, Bt and Bn on the radial, longitude and latitude faces.
+    gamma : float
+        Adiabatic index.
+    use_plm : bool
+        Whether to use PLM reconstruction.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
+    flux_r, flux_lon, flux_lat : ndarray
+        Fluxes through the radial faces, with shape (nlon, nlat, nr + 1, 7), the
+        longitude faces, with shape (nlat, nr, 2 * nlon, 7), and the latitude faces,
+        with shape (nlon, nr, nlat + 1, 7), filled in place.
+
+    Returns
+    -------
+    None
+    """
+    nlon, nlat, nr = q.shape[0], q.shape[1], q.shape[2]
+    for j_ in prange(nlon):
+        j = np.int64(j_)
+        slopes = np.empty((nr, 8))
+        for k in range(nlat):
+            _radial_fluxes_mhd_2d(
+                q[j, k], br_f[j, k], gamma, use_plm, slopes, flux_r[j, k]
+            )
+    for k_ in prange(nlat):
+        k = np.int64(k_)
+        slopes = np.empty((nlon, 8))
+        for i in range(1, nr):
+            _azimuthal_fluxes_mhd_2d(
+                q[:, k],
+                i,
+                bt_f[:, k],
+                gamma,
+                use_plm,
+                left,
+                right,
+                slopes,
+                flux_lon[k, i],
+            )
+    for j_ in prange(nlon):
+        j = np.int64(j_)
+        slopes = np.empty((nlat, 8))
+        for i in range(1, nr):
+            _latitude_fluxes_mhd_3d(
+                q[j, :, i], bn_f[j, :, i], gamma, use_plm, slopes, flux_lat[j, i]
+            )
+
+
+@njit(cache=NUMBA_CACHE)
+def _face_cells(f, nlon, left, right):
+    """Return the cells on the low and high sides of a longitude face, or -1 if unused.
+
+    Parameters
+    ----------
+    f : int
+        Longitude face.
+    nlon : int
+        Number of longitudes.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
+
+    Returns
+    -------
+    tuple of int
+        The cells on the low and high sides. At an open side both are the cell beside
+        it.
+    """
+    if f < nlon:
+        return (left[f] if left[f] >= 0 else f), f
+    jl = f - nlon
+    if right[jl] >= 0:
+        return -1, -1
+    return jl, jl
+
+
+@njit(cache=NUMBA_CACHE, parallel=True)
+def _edge_fields_mhd_3d(q, flux_r, flux_lon, flux_lat, left, right, en, et, er):
+    """Compute the electric field along the edges of the cells.
+
+    The edges on the innermost radial face of the domain, with radial index 1, are
+    set by the boundary and are not filled here.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states, with shape (nlon, nlat, nr, 8).
+    flux_r, flux_lon, flux_lat : ndarray
+        Fluxes through the radial, longitude and latitude faces.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
+    en, et, er : ndarray
+        Electric field along n, t and r on the edges, filled in place.
+
+    Returns
+    -------
+    None
+    """
+    nlon, nlat, nr = q.shape[0], q.shape[1], q.shape[2]
+    for f_ in prange(2 * nlon):
+        f = np.int64(f_)
+        jl, jh = _face_cells(f, nlon, left, right)
+        if jl < 0:
+            continue
+        for k in range(nlat):
+            # Along n, between longitudes and between radial cells
+            for i in range(2, nr + 1):
+                lo = i - 1
+                hi = min(i, nr - 1)
+                en[f, k, i] = _upwind_edge(
+                    flux_lon[k, lo, f, 6],
+                    flux_lon[k, hi, f, 6],
+                    flux_lon[k, lo, f, 0],
+                    flux_lon[k, hi, f, 0],
+                    -flux_r[jl, k, i, 6],
+                    -flux_r[jh, k, i, 6],
+                    flux_r[jl, k, i, 0],
+                    flux_r[jh, k, i, 0],
+                    q[jl, k, lo, 3] * q[jl, k, lo, 6]
+                    - q[jl, k, lo, 1] * q[jl, k, lo, 7],
+                    q[jh, k, lo, 3] * q[jh, k, lo, 6]
+                    - q[jh, k, lo, 1] * q[jh, k, lo, 7],
+                    q[jl, k, hi, 3] * q[jl, k, hi, 6]
+                    - q[jl, k, hi, 1] * q[jl, k, hi, 7],
+                    q[jh, k, hi, 3] * q[jh, k, hi, 6]
+                    - q[jh, k, hi, 1] * q[jh, k, hi, 7],
+                )
+        # Along r, between longitudes and between latitudes
+        for g in range(nlat + 1):
+            kl = max(g - 1, 0)
+            kh = min(g, nlat - 1)
+            for i in range(1, nr):
+                er[f, g, i] = _upwind_edge(
+                    -flux_lon[kl, i, f, 5],
+                    -flux_lon[kh, i, f, 5],
+                    flux_lon[kl, i, f, 0],
+                    flux_lon[kh, i, f, 0],
+                    flux_lat[jl, i, g, 6],
+                    flux_lat[jh, i, g, 6],
+                    flux_lat[jl, i, g, 0],
+                    flux_lat[jh, i, g, 0],
+                    q[jl, kl, i, 4] * q[jl, kl, i, 7]
+                    - q[jl, kl, i, 3] * q[jl, kl, i, 5],
+                    q[jh, kl, i, 4] * q[jh, kl, i, 7]
+                    - q[jh, kl, i, 3] * q[jh, kl, i, 5],
+                    q[jl, kh, i, 4] * q[jl, kh, i, 7]
+                    - q[jl, kh, i, 3] * q[jl, kh, i, 5],
+                    q[jh, kh, i, 4] * q[jh, kh, i, 7]
+                    - q[jh, kh, i, 3] * q[jh, kh, i, 5],
+                )
+    # Along t, between latitudes and between radial cells
+    for j_ in prange(nlon):
+        j = np.int64(j_)
+        for g in range(nlat + 1):
+            kl = max(g - 1, 0)
+            kh = min(g, nlat - 1)
+            for i in range(2, nr + 1):
+                lo = i - 1
+                hi = min(i, nr - 1)
+                et[j, g, i] = _upwind_edge(
+                    -flux_lat[j, lo, g, 5],
+                    -flux_lat[j, hi, g, 5],
+                    flux_lat[j, lo, g, 0],
+                    flux_lat[j, hi, g, 0],
+                    flux_r[j, kl, i, 5],
+                    flux_r[j, kh, i, 5],
+                    flux_r[j, kl, i, 0],
+                    flux_r[j, kh, i, 0],
+                    q[j, kl, lo, 1] * q[j, kl, lo, 5]
+                    - q[j, kl, lo, 4] * q[j, kl, lo, 6],
+                    q[j, kh, lo, 1] * q[j, kh, lo, 5]
+                    - q[j, kh, lo, 4] * q[j, kh, lo, 6],
+                    q[j, kl, hi, 1] * q[j, kl, hi, 5]
+                    - q[j, kl, hi, 4] * q[j, kl, hi, 6],
+                    q[j, kh, hi, 1] * q[j, kh, hi, 5]
+                    - q[j, kh, hi, 4] * q[j, kh, hi, 6],
+                )
+
+
+@njit(cache=NUMBA_CACHE)
+def _rope_potential_3d(x, y, z, t, ropes):
+    """Return the vector potential of the Gold-Hoyle flux ropes of cone CMEs.
+
+    Each rope fills the sphere of its cone as it passes through the inner boundary,
+    as for the plasma of the CME. Its axis is perpendicular to the direction of the
+    CME, at the tilt angle from east towards north. The potential is that of a
+    straight Gold-Hoyle rope, which falls smoothly to zero over the outer half of the
+    radius of the sphere. There, the field of the rope closes on itself, with a
+    strength that stays below that on the axis.
+
+    Parameters
+    ----------
+    x, y, z : float
+        Position, in m, in the frame of the model.
+    t : float
+        Time, in s.
+    ropes : ndarray
+        One row per rope: launch time, longitude and latitude of the CME, radius and
+        thickness of the sphere, its speed through the boundary, radius of the
+        boundary, axial field on the axis, tilt, handedness and twist, in SI units.
+
+    Returns
+    -------
+    tuple of float
+        The vector potential, in T m, and the sum over the ropes of their speed times
+        the radial part of their potential, in V.
+    """
+    ax = 0.0
+    ay = 0.0
+    az = 0.0
+    moving = 0.0
+    taper = 0.5
+    distance = np.sqrt(x * x + y * y + z * z)
+    for c in range(ropes.shape[0]):
+        t0 = ropes[c, 0]
+        lon = ropes[c, 1]
+        lat = ropes[c, 2]
+        radius = ropes[c, 3]
+        thickness = ropes[c, 4]
+        speed = ropes[c, 5]
+        r0 = ropes[c, 6]
+        b0 = ropes[c, 7]
+        tilt = ropes[c, 8]
+        hand = ropes[c, 9]
+        twist = ropes[c, 10]
+        height = speed * (t - t0)
+        if height < 0.0 or height > 2 * radius + thickness:
+            continue
+        if height < radius:
+            ahead = radius - height
+        elif height <= radius + thickness:
+            ahead = 0.0
+        else:
+            ahead = radius + thickness - height
+        # Directions at the centre of the CME
+        dx = np.cos(lat) * np.cos(lon)
+        dy = np.cos(lat) * np.sin(lon)
+        dz = np.sin(lat)
+        ex, ey = -np.sin(lon), np.cos(lon)
+        nx = -np.sin(lat) * np.cos(lon)
+        ny = -np.sin(lat) * np.sin(lon)
+        nz = np.cos(lat)
+        along = (x * dx + y * dy + z * dz) / distance
+        if along <= 0.0:
+            continue
+        # Offset across the cone, as for the plasma, and along it from the centre
+        gx = x / (distance * along) - dx
+        gy = y / (distance * along) - dy
+        gz = z / (distance * along) - dz
+        qe = distance * (gx * ex + gy * ey) / radius
+        qn = distance * (gx * nx + gy * ny + gz * nz) / radius
+        qd = (distance - r0 + ahead) / radius
+        size = np.sqrt(qd * qd + qe * qe + qn * qn)
+        if size >= 1.0:
+            continue
+        if size <= 1.0 - taper:
+            weight = 1.0
+        else:
+            weight = 0.5 * (1.0 + np.cos(np.pi * (size - 1.0 + taper) / taper))
+        # The axis, and the offset from it
+        cx = np.cos(tilt) * ex + np.sin(tilt) * nx
+        cy = np.cos(tilt) * ey + np.sin(tilt) * ny
+        cz = np.sin(tilt) * nz
+        lx = qd * dx + qe * ex + qn * nx
+        ly = qd * dy + qe * ey + qn * ny
+        lz = qd * dz + qn * nz
+        on_axis = lx * cx + ly * cy + lz * cz
+        px = lx - on_axis * cx
+        py = ly - on_axis * cy
+        pz = lz - on_axis * cz
+        rho2 = px * px + py * py + pz * pz
+        log = np.log1p(twist * twist * rho2)
+        # Poloidal field, from a potential along the axis
+        poloidal = hand * b0 * radius / (2 * twist) * (np.log1p(twist * twist) - log)
+        rope_x = weight * poloidal * cx
+        rope_y = weight * poloidal * cy
+        rope_z = weight * poloidal * cz
+        # Axial field, from a potential around the axis: B0 R log / (2 tau^2 rho) along
+        # axis x offset / rho
+        if rho2 > 0.0:
+            around = weight * b0 * radius * log / (2 * twist * twist * rho2)
+            rope_x += around * (cy * pz - cz * py)
+            rope_y += around * (cz * px - cx * pz)
+            rope_z += around * (cx * py - cy * px)
+        ax += rope_x
+        ay += rope_y
+        az += rope_z
+        moving += speed * (rope_x * x + rope_y * y + rope_z * z) / distance
+    return ax, ay, az, moving
+
+
+@njit(cache=NUMBA_CACHE)
+def _rope_components_3d(radius, lon, lat, t, ropes):
+    """Return the vector potential of the flux ropes along r, t and n at a point.
+
+    Parameters
+    ----------
+    radius, lon, lat : float
+        Position, in m and rad.
+    t : float
+        Time, in s.
+    ropes : ndarray
+        The flux ropes, as for :func:`_rope_potential_3d`.
+
+    Returns
+    -------
+    tuple of float
+        The potential along r, t and n, in T m, and the speed of the ropes times the
+        radial part of their potential, in V.
+    """
+    cl, sl = np.cos(lat), np.sin(lat)
+    cp, sp = np.cos(lon), np.sin(lon)
+    ax, ay, az, moving = _rope_potential_3d(
+        radius * cl * cp, radius * cl * sp, radius * sl, t, ropes
+    )
+    return (
+        ax * cl * cp + ay * cl * sp + az * sl,
+        -ax * sp + ay * cp,
+        -ax * sl * cp - ay * sl * sp + az * cl,
+        moving,
+    )
+
+
+@njit(cache=NUMBA_CACHE)
+def _rope_field_3d(radius, lon, lat, t, ropes):
+    """Return the field of the flux ropes along r, t and n at a point.
+
+    Parameters
+    ----------
+    radius, lon, lat : float
+        Position, in m and rad.
+    t : float
+        Time, in s.
+    ropes : ndarray
+        The flux ropes, as for :func:`_rope_potential_3d`.
+
+    Returns
+    -------
+    tuple of float
+        The field along r, t and n, in T, from the curl of the potential.
+    """
+    if ropes.shape[0] == 0:
+        return 0.0, 0.0, 0.0
+    step = 1e-3 * ropes[0, 3]
+    cl, sl = np.cos(lat), np.sin(lat)
+    cp, sp = np.cos(lon), np.sin(lon)
+    x, y, z = radius * cl * cp, radius * cl * sp, radius * sl
+    xp = _rope_potential_3d(x + step, y, z, t, ropes)
+    xm = _rope_potential_3d(x - step, y, z, t, ropes)
+    yp = _rope_potential_3d(x, y + step, z, t, ropes)
+    ym = _rope_potential_3d(x, y - step, z, t, ropes)
+    zp = _rope_potential_3d(x, y, z + step, t, ropes)
+    zm = _rope_potential_3d(x, y, z - step, t, ropes)
+    scale = 0.5 / step
+    bx = ((yp[2] - ym[2]) - (zp[1] - zm[1])) * scale
+    by = ((zp[0] - zm[0]) - (xp[2] - xm[2])) * scale
+    bz = ((xp[1] - xm[1]) - (yp[0] - ym[0])) * scale
+    return (
+        bx * cl * cp + by * cl * sp + bz * sl,
+        -bx * sp + by * cp,
+        -bx * sl * cp - by * sl * sp + bz * cl,
+    )
+
+
+@njit(cache=NUMBA_CACHE)
+def _rope_boundary_3d(
+    t,
+    ropes,
+    r,
+    r_int,
+    lon,
+    dphi,
+    lat_edges,
+    cos_face,
+    dsin,
+    dlat,
+    right,
+    an,
+    at,
+    gn,
+    gt,
+    br_rope,
+    bt_rope,
+    bn_rope,
+):
+    """Evaluate the flux ropes on the innermost radial face of the domain.
+
+    The electric field of a rope that moves with speed v is minus the rate of change
+    of its potential A, less the gradient of v.A. That gradient does not change the
+    field, but makes the electric field that of the moving plasma, which the edges of
+    the domain beyond the boundary carry.
+
+    Parameters
+    ----------
+    t : float
+        Time, in s.
+    ropes : ndarray
+        The flux ropes, as for :func:`_rope_potential_3d`.
+    r, r_int : ndarray
+        Cell-centre and interface radii.
+    lon : ndarray
+        Longitude of each cell centre, in rad.
+    dphi : float
+        Cell width in longitude, in rad.
+    lat_edges, cos_face, dsin, dlat : ndarray
+        Latitudes of the faces between cells, their cosines, and the width of each
+        cell in the sine of latitude and in latitude.
+    right : ndarray
+        Index of the cell on the right of every longitude, or -1 at an open side.
+    an, at : ndarray
+        Potential along n on the edges at the longitude faces, with shape
+        (2 * nlon, nlat), and along t on the edges at the latitude faces, with shape
+        (nlon, nlat + 1), filled in place.
+    gn, gt : ndarray
+        Minus the gradient of v.A along those edges, with the same shapes, filled in
+        place.
+    br_rope : ndarray
+        Br of the ropes on the innermost radial faces, with shape (nlon, nlat),
+        filled in place from the circulation of the potential.
+    bt_rope, bn_rope : ndarray
+        Bt and Bn of the ropes on the faces of the boundary cells, with shapes
+        (2 * nlon, nlat) and (nlon, nlat + 1), filled in place.
+
+    Returns
+    -------
+    None
+    """
+    nlon = lon.size
+    nlat = dsin.size
+    face = r_int[1]
+    # v.A at the corners of the faces
+    moving = np.empty((2 * nlon, nlat + 1))
+    for f in range(2 * nlon):
+        jl = f if f < nlon else f - nlon
+        phi = lon[jl] - 0.5 * dphi if f < nlon else lon[jl] + 0.5 * dphi
+        for g in range(nlat + 1):
+            moving[f, g] = _rope_components_3d(face, phi, lat_edges[g], t, ropes)[3]
+        for k in range(nlat):
+            middle = 0.5 * (lat_edges[k] + lat_edges[k + 1])
+            an[f, k] = _rope_components_3d(face, phi, middle, t, ropes)[2]
+            gn[f, k] = -(moving[f, k + 1] - moving[f, k]) / (face * dlat[k])
+            bt_rope[f, k] = _rope_field_3d(r[0], phi, middle, t, ropes)[1]
+    for j in range(nlon):
+        jp = right[j] if right[j] >= 0 else nlon + j
+        for g in range(nlat + 1):
+            at[j, g] = _rope_components_3d(face, lon[j], lat_edges[g], t, ropes)[1]
+            gt[j, g] = -(moving[jp, g] - moving[j, g]) / (face * cos_face[g] * dphi)
+            bn_rope[j, g] = _rope_field_3d(r[0], lon[j], lat_edges[g], t, ropes)[2]
+    for j in range(nlon):
+        jp = right[j] if right[j] >= 0 else nlon + j
+        for k in range(nlat):
+            # Circulation of the potential round the face
+            circulation = (
+                at[j, k] * cos_face[k] - at[j, k + 1] * cos_face[k + 1]
+            ) * dphi
+            circulation += (an[jp, k] - an[j, k]) * dlat[k]
+            br_rope[j, k] = circulation / (face * dphi * dsin[k])
+
+
+@njit(cache=NUMBA_CACHE)
+def _boundary_field_mhd_3d(
+    bc,
+    br_f,
+    en_rope,
+    et_rope,
+    omega,
+    r,
+    r_int,
+    cos_lat,
+    cos_face,
+    dsin,
+    dlat,
+    dphi,
+    dt,
+    left,
+    right,
+    en,
+    et,
+):
+    """Set the electric field on the edges of the innermost radial faces of the domain.
+
+    Along each row of latitude, the differences between the edges along n take Br on
+    those faces to its boundary values at the end of the step, as in the plane. Their
+    mean is that of a boundary which rotates with the Sun, and of the flux ropes. The
+    edges along t carry the ropes alone.
+
+    Parameters
+    ----------
+    bc : ndarray
+        Inner-boundary density, radial velocity, pressure, Br, and Br of the flux
+        ropes on the innermost radial faces, of each column, with shape
+        (nlon, nlat, 5).
+    br_f : ndarray
+        Br on the radial faces at the start of the step.
+    en_rope, et_rope : ndarray
+        Electric field of the ropes on the edges along n and t of those faces.
+    omega : float
+        Rotation rate of the Sun, in rad/s.
+    r, r_int : ndarray
+        Cell-centre and interface radii.
+    cos_lat, cos_face, dsin, dlat : ndarray
+        Cosine of the latitude of each cell centre and face, and the width of each cell
+        in the sine of latitude and in latitude.
+    dphi : float
+        Cell width in longitude, in rad.
+    dt : float
+        Time step.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
+    en, et : ndarray
+        Electric field along n and t on the edges. The entries with radial index 1 are
+        filled in place.
+
+    Returns
+    -------
+    None
+    """
+    nlon = bc.shape[0]
+    nlat = bc.shape[1]
+    face = r_int[1]
+    scale = (r[0] / face) ** 2
+    for j in range(nlon):
+        for g in range(nlat + 1):
+            et[j, g, 1] = et_rope[j, g]
+    change = np.empty(nlon)
+    for k in range(nlat):
+        rotation = omega * r[0] * r[0] / face * cos_lat[k]
+        step = face * dphi * dsin[k] / (dt * dlat[k])
+        lift = dphi / dlat[k]
+        for j in range(nlon):
+            # The change in the edge field along n across each cell that takes Br to
+            # its target, given the edge fields along t
+            change[j] = step * (scale * bc[j, k, 3] + bc[j, k, 4] - br_f[j, k, 1])
+            change[j] -= lift * (
+                et[j, k + 1, 1] * cos_face[k + 1] - et[j, k, 1] * cos_face[k]
+            )
+
+        periodic = True
+        for start in range(nlon):
+            if left[start] >= 0:
+                continue
+            periodic = False
+            j = start
+            f = start
+            value = 0.0
+            total = 0.0
+            count = 0
+            while True:
+                en[f, k, 1] = value
+                edge = (
+                    bc[j, k, 3]
+                    if left[j] < 0
+                    else 0.5 * (bc[left[j], k, 3] + bc[j, k, 3])
+                )
+                total += rotation * edge + en_rope[f, k] - value
+                count += 1
+                value -= change[j]
+                if right[j] < 0:
+                    f = nlon + j
+                    en[f, k, 1] = value
+                    total += rotation * bc[j, k, 3] + en_rope[f, k] - value
+                    count += 1
+                    break
+                j = right[j]
+                f = j
+            shift = total / count
+            j = start
+            en[j, k, 1] += shift
+            while right[j] >= 0:
+                j = right[j]
+                en[j, k, 1] += shift
+            en[nlon + j, k, 1] += shift
+
+        if periodic:
+            excess = 0.0
+            for j in range(nlon):
+                excess += change[j]
+            excess /= nlon
+            j = 0
+            value = 0.0
+            total = 0.0
+            for _ in range(nlon):
+                en[j, k, 1] = value
+                edge = 0.5 * (bc[left[j], k, 3] + bc[j, k, 3])
+                total += rotation * edge + en_rope[j, k] - value
+                value -= change[j] - excess
+                j = right[j]
+            shift = total / nlon
+            for j in range(nlon):
+                en[j, k, 1] += shift
+
+
+@njit(cache=NUMBA_CACHE)
+def _set_boundary_mhd_3d(
+    U,
+    br_f,
+    bt_f,
+    bn_f,
+    bc,
+    bt_rope,
+    bn_rope,
+    omega,
+    r,
+    r_int,
+    cos_lat,
+    left,
+    right,
+    gamma,
+):
+    """Set the inner-boundary cells, which rotate with the Sun.
+
+    Parameters
+    ----------
+    U : ndarray
+        Conserved states, updated in place.
+    br_f, bt_f, bn_f : ndarray
+        Face fields. Those of the boundary cells are updated in place.
+    bc : ndarray
+        Inner-boundary state of each column, as for :func:`_boundary_field_mhd_3d`.
+    bt_rope, bn_rope : ndarray
+        Bt and Bn of the flux ropes on the faces of the boundary cells.
+    omega : float
+        Rotation rate of the Sun, in rad/s.
+    r, r_int : ndarray
+        Cell-centre and interface radii.
+    cos_lat : ndarray
+        Cosine of the latitude of each cell centre.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
+    gamma : float
+        Adiabatic index.
+
+    Returns
+    -------
+    None
+    """
+    nlon = U.shape[0]
+    nlat = U.shape[1]
+    for k in range(nlat):
+        spiral = -omega * r[0] * cos_lat[k]
+        for j in range(nlon):
+            br_f[j, k, 0] = bc[j, k, 3] * (r[0] / r_int[0]) ** 2
+            br_f[j, k, 0] += bc[j, k, 4] * (r_int[1] / r_int[0]) ** 2
+            bt = spiral * bc[j, k, 3] / bc[j, k, 1]
+            if left[j] >= 0:
+                jm = left[j]
+                bt_f[j, k, 0] = 0.5 * (bt + spiral * bc[jm, k, 3] / bc[jm, k, 1])
+            else:
+                bt_f[j, k, 0] = bt
+            bt_f[j, k, 0] += bt_rope[j, k]
+            if right[j] < 0:
+                bt_f[nlon + j, k, 0] = bt + bt_rope[nlon + j, k]
+    for j in range(nlon):
+        for g in range(nlat + 1):
+            bn_f[j, g, 0] = bn_rope[j, g]
+    for j in range(nlon):
+        jp = right[j] if right[j] >= 0 else nlon + j
+        for k in range(nlat):
+            rho = bc[j, k, 0]
+            vr = bc[j, k, 1]
+            lo = r_int[0]
+            hi = r_int[1]
+            br = (
+                0.5
+                * (lo * lo * br_f[j, k, 0] + hi * hi * br_f[j, k, 1])
+                / (r[0] * r[0])
+            )
+            bt = 0.5 * (bt_f[j, k, 0] + bt_f[jp, k, 0])
+            bn = 0.5 * (bn_f[j, k, 0] + bn_f[j, k + 1, 0])
+            U[j, k, 0, 0] = rho
+            U[j, k, 0, 1] = rho * vr
+            U[j, k, 0, 2] = bc[j, k, 2] / (gamma - 1.0) + 0.5 * rho * vr * vr
+            U[j, k, 0, 2] += (br * br + bt * bt + bn * bn) / (2.0 * MU0)
+            U[j, k, 0, 3] = 0.0
+            U[j, k, 0, 4] = 0.0
+
+
+@njit(cache=NUMBA_CACHE, parallel=True)
+def _update_mhd_3d(
+    U,
+    br_f,
+    bt_f,
+    bn_f,
+    U_new,
+    br_new,
+    bt_new,
+    bn_new,
+    q,
+    flux_r,
+    flux_lon,
+    flux_lat,
+    en,
+    et,
+    er,
+    r,
+    r_int,
+    A,
+    V,
+    dphi,
+    cos_lat,
+    cos_face,
+    dsin,
+    dlat,
+    dt,
+    gravity,
+    right,
+):
+    """Apply the fluxes and the edge fields to the cells and faces beyond the boundary.
+
+    Parameters
+    ----------
+    U, br_f, bt_f, bn_f : ndarray
+        Conserved states and face fields at the start of the step.
+    U_new, br_new, bt_new, bn_new : ndarray
+        The same after the step, filled in place for every cell and face beyond the
+        boundary cells.
+    q : ndarray
+        Primitive states of U.
+    flux_r, flux_lon, flux_lat : ndarray
+        Fluxes through the faces.
+    en, et, er : ndarray
+        Electric field along the edges.
+    r, r_int, A, V : ndarray
+        Cell-centre radii, interface radii, interface areas and cell volumes.
+    dphi : float
+        Cell width in longitude, in rad.
+    cos_lat, cos_face, dsin, dlat : ndarray
+        Latitude geometry, as for :func:`_boundary_field_mhd_3d`.
+    dt : float
+        Time step.
+    gravity : bool
+        Whether to include the gravity of the Sun.
+    right : ndarray
+        Index of the cell on the right of every longitude, or -1 at an open side.
+
+    Returns
+    -------
+    None
+    """
+    nlon, nlat, nr = U.shape[0], U.shape[1], U.shape[2]
+    for j_ in prange(nlon):
+        j = np.int64(j_)
+        jp = right[j] if right[j] >= 0 else nlon + j
+        change = np.empty(5)
+        for k in range(nlat):
+            cos_lo = cos_face[k]
+            cos_hi = cos_face[k + 1]
+            for i in range(1, nr):
+                inv_V = 1.0 / V[i]
+                rho = q[j, k, i, 0]
+                p = q[j, k, i, 2]
+                vt = q[j, k, i, 3]
+                vn = q[j, k, i, 4]
+                field2 = q[j, k, i, 5] ** 2 + q[j, k, i, 6] ** 2 + q[j, k, i, 7] ** 2
+                lo = r_int[i]
+                hi = r_int[i + 1]
+                bend = (A[i + 1] - A[i]) * inv_V
+                inv_r = 0.5 * bend
+                inv_arc = inv_r * dlat[k] / (dphi * dsin[k])
+                f_lo = flux_r[j, k, i]
+                f_hi = flux_r[j, k, i + 1]
+                g_lo = flux_lon[k, i, j]
+                g_hi = flux_lon[k, i, jp]
+                h_lo = flux_lat[j, i, k]
+                h_hi = flux_lat[j, i, k + 1]
+
+                for m in range(3):
+                    change[m] = -(A[i + 1] * f_hi[m] - A[i] * f_lo[m]) * inv_V
+                    change[m] -= inv_arc * (g_hi[m] - g_lo[m])
+                    change[m] -= inv_r * (cos_hi * h_hi[m] - cos_lo * h_lo[m]) / dsin[k]
+                # Geometric source terms of the radial momentum: the pressure, the tension
+                # of the radial field and the centrifugal force
+                change[1] += bend * (
+                    p + br_f[j, k, i] * br_f[j, k, i + 1] / (2.0 * MU0)
+                )
+                change[1] += rho * (vt * vt + vn * vn) * inv_r
+                # Angular momentum about the polar axis has no source term
+                change[3] = (
+                    -(A[i + 1] * hi * f_hi[3] - A[i] * lo * f_lo[3])
+                    * inv_V
+                    * cos_lat[k]
+                )
+                change[3] -= (g_hi[3] - g_lo[3]) / dphi
+                change[3] -= (
+                    cos_hi * cos_hi * h_hi[3] - cos_lo * cos_lo * h_lo[3]
+                ) / dsin[k]
+                # Northward momentum times radius, with the stress along t as its source
+                change[4] = -(A[i + 1] * hi * f_hi[4] - A[i] * lo * f_lo[4]) * inv_V
+                change[4] -= (g_hi[4] - g_lo[4]) * dlat[k] / (dphi * dsin[k])
+                change[4] -= (cos_hi * h_hi[4] - cos_lo * h_lo[4]) / dsin[k]
+                stress = (
+                    rho * vt * vt + p + field2 / (2.0 * MU0) - q[j, k, i, 7] ** 2 / MU0
+                )
+                change[4] += (cos_hi - cos_lo) * stress / dsin[k]
+                if gravity:
+                    pull = -GM_SUN / (r[i] * r[i])
+                    change[1] += rho * pull
+                    change[2] += rho * q[j, k, i, 1] * pull
+
+                for m in range(5):
+                    U_new[j, k, i, m] = U[j, k, i, m] + dt * change[m]
+                if U_new[j, k, i, 0] < SMALL_RHO or U_new[j, k, i, 2] < SMALL_P:
+                    for m in range(5):
+                        U_new[j, k, i, m] = U[j, k, i, m]
+
+            # Radial faces
+            for i in range(1, nr + 1):
+                face = r_int[i]
+                value = (
+                    -(en[jp, k, i] - en[j, k, i]) * dlat[k] / (face * dphi * dsin[k])
+                )
+                value += (et[j, k + 1, i] * cos_hi - et[j, k, i] * cos_lo) / (
+                    face * dsin[k]
+                )
+                br_new[j, k, i] = br_f[j, k, i] + dt * value
+        # Latitude faces
+        for g in range(nlat + 1):
+            for i in range(1, nr):
+                lo = r_int[i]
+                hi = r_int[i + 1]
+                area = 0.5 * (hi - lo) * (hi + lo)
+                value = -(hi * et[j, g, i + 1] - lo * et[j, g, i]) / area
+                value += (
+                    (er[jp, g, i] - er[j, g, i])
+                    * (hi - lo)
+                    / (area * cos_face[g] * dphi)
+                )
+                bn_new[j, g, i] = bn_f[j, g, i] + dt * value
+    # Longitude faces
+    for f_ in prange(2 * nlon):
+        f = np.int64(f_)
+        if f >= nlon and right[f - nlon] >= 0:
+            continue
+        for k in range(nlat):
+            for i in range(1, nr):
+                lo = r_int[i]
+                hi = r_int[i + 1]
+                area = 0.5 * (hi - lo) * (hi + lo)
+                value = -(er[f, k + 1, i] - er[f, k, i]) * (hi - lo)
+                value += (hi * en[f, k, i + 1] - lo * en[f, k, i]) * dlat[k]
+                bt_new[f, k, i] = bt_f[f, k, i] + dt * value / (area * dlat[k])
+
+
+@njit(cache=NUMBA_CACHE, parallel=True)
+def _get_dt_mhd_3d(q, min_dx, inv_arc, inv_lat, gamma, cfl):
+    """Return the CFL-limited time step for the volume.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states, with shape (nlon, nlat, nr, 8).
+    min_dx : float
+        Smallest radial cell width.
+    inv_arc, inv_lat : ndarray
+        Reciprocal of each cell's width in longitude and latitude, with shape
+        (nlat, nr), zero for a direction with a single cell.
+    gamma, cfl : float
+        Adiabatic index and CFL number.
+
+    Returns
+    -------
+    float
+        Stable time step, from the sum of the signal rates of the three directions.
+    """
+    nlon = q.shape[0]
+    rates = np.zeros(nlon)
+    for j_ in prange(nlon):
+        j = np.int64(j_)
+        for k in range(q.shape[1]):
+            for i in range(q.shape[2]):
+                rho = q[j, k, i, 0]
+                field = q[j, k, i, 5] ** 2 + q[j, k, i, 6] ** 2 + q[j, k, i, 7] ** 2
+                c = np.sqrt((gamma * q[j, k, i, 2] + field / MU0) / rho)
+                rate = (abs(q[j, k, i, 1]) + c) / min_dx
+                rate += (abs(q[j, k, i, 3]) + c) * inv_arc[k, i]
+                rate += (abs(q[j, k, i, 4]) + c) * inv_lat[k, i]
+                rates[j] = max(rates[j], rate)
+    top = rates.max()
+    if top == 0:
+        return 1.0
+    return cfl / top
+
+
+@njit(cache=NUMBA_CACHE)
+def _boundary_state_mhd_3d(t, bc_times, bc_v, bc_rho, bc_T, bc_br, bc):
+    """Interpolate the inner-boundary state of every column to a time.
+
+    Parameters
+    ----------
+    t : float
+        Time, in s.
+    bc_times : ndarray
+        Sample times of the boundary conditions.
+    bc_v, bc_rho, bc_T, bc_br : ndarray
+        Inner-boundary samples in SI units, with shape (nlon, nlat, len(bc_times)).
+    bc : ndarray
+        Inner-boundary state of each column, as for :func:`_boundary_field_mhd_3d`.
+        All but the Br of the flux ropes is filled in place.
+
+    Returns
+    -------
+    None
+    """
+    n = bc_times.size
+    if n == 1 or t <= bc_times[0]:
+        lower, upper, weight = 0, 0, 0.0
+    elif t >= bc_times[n - 1]:
+        lower, upper, weight = n - 1, n - 1, 0.0
+    else:
+        upper = np.searchsorted(bc_times, t, side="right")
+        lower = upper - 1
+        weight = (t - bc_times[lower]) / (bc_times[upper] - bc_times[lower])
+    for j in range(bc.shape[0]):
+        for k in range(bc.shape[1]):
+            rho = bc_rho[j, k, lower] + weight * (
+                bc_rho[j, k, upper] - bc_rho[j, k, lower]
+            )
+            T = bc_T[j, k, lower] + weight * (bc_T[j, k, upper] - bc_T[j, k, lower])
+            bc[j, k, 0] = rho
+            bc[j, k, 1] = bc_v[j, k, lower] + weight * (
+                bc_v[j, k, upper] - bc_v[j, k, lower]
+            )
+            bc[j, k, 2] = rho * K_B_SI * T / M_P_SI
+            bc[j, k, 3] = bc_br[j, k, lower] + weight * (
+                bc_br[j, k, upper] - bc_br[j, k, lower]
+            )
+
+
+@njit(cache=NUMBA_CACHE)
+def _mhd_snapshot_3d(q, row, out):
+    """Store the plasma and magnetic field of the volume at one output time.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states, with shape (nlon, nlat, nr, 8).
+    row : int
+        Output time index.
+    out : ndarray
+        Radial velocity, density, temperature, t and n velocity, Br, Bt and Bn, with
+        shape (nlat, 8, nt, nr, nlon), filled in place.
+
+    Returns
+    -------
+    None
+    """
+    for k in range(q.shape[1]):
+        for i in range(q.shape[2]):
+            for j in range(q.shape[0]):
+                rho = q[j, k, i, 0]
+                out[k, 0, row, i, j] = q[j, k, i, 1]
+                out[k, 1, row, i, j] = rho
+                out[k, 2, row, i, j] = q[j, k, i, 2] * M_P_SI / (rho * K_B_SI)
+                out[k, 3, row, i, j] = q[j, k, i, 3]
+                out[k, 4, row, i, j] = q[j, k, i, 4]
+                out[k, 5, row, i, j] = q[j, k, i, 6]
+                out[k, 6, row, i, j] = q[j, k, i, 7]
+                out[k, 7, row, i, j] = q[j, k, i, 5]
+
+
+@njit(cache=NUMBA_CACHE)
+def _step_euler_mhd_3d(
+    U,
+    br_f,
+    bt_f,
+    bn_f,
+    U_new,
+    br_new,
+    bt_new,
+    bn_new,
+    bc,
+    rope,
+    omega,
+    r,
+    r_int,
+    A,
+    V,
+    dphi,
+    cos_lat,
+    cos_face,
+    dsin,
+    dlat,
+    dt,
+    gamma,
+    use_plm,
+    gravity,
+    left,
+    right,
+    q,
+    flux_r,
+    flux_lon,
+    flux_lat,
+    en,
+    et,
+    er,
+):
+    """Take an unsplit Euler step of the volume.
+
+    Parameters
+    ----------
+    U, br_f, bt_f, bn_f : ndarray
+        Conserved states and face fields.
+    U_new, br_new, bt_new, bn_new : ndarray
+        The same after the step, filled in place.
+    bc : ndarray
+        Inner-boundary state of each column at the end of the step.
+    rope : tuple of ndarray
+        Bt and Bn of the flux ropes on the faces of the boundary cells.
+    omega : float
+        Rotation rate of the Sun, in rad/s.
+    r, r_int, A, V : ndarray
+        Cell-centre radii, interface radii, interface areas and cell volumes.
+    dphi : float
+        Cell width in longitude, in rad.
+    cos_lat, cos_face, dsin, dlat : ndarray
+        Latitude geometry.
+    dt, gamma : float
+        Time step and adiabatic index.
+    use_plm, gravity : bool
+        PLM reconstruction and gravity switches.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
+    q : ndarray
+        Primitive states of U.
+    flux_r, flux_lon, flux_lat : ndarray
+        Work arrays for the fluxes.
+    en, et, er : ndarray
+        Electric field along the edges. The entries on the innermost radial face of the
+        domain are those from :func:`_boundary_field_mhd_3d`.
+
+    Returns
+    -------
+    None
+    """
+    _fluxes_mhd_3d(
+        q, br_f, bt_f, bn_f, gamma, use_plm, left, right, flux_r, flux_lon, flux_lat
+    )
+    _edge_fields_mhd_3d(q, flux_r, flux_lon, flux_lat, left, right, en, et, er)
+    _update_mhd_3d(
+        U,
+        br_f,
+        bt_f,
+        bn_f,
+        U_new,
+        br_new,
+        bt_new,
+        bn_new,
+        q,
+        flux_r,
+        flux_lon,
+        flux_lat,
+        en,
+        et,
+        er,
+        r,
+        r_int,
+        A,
+        V,
+        dphi,
+        cos_lat,
+        cos_face,
+        dsin,
+        dlat,
+        dt,
+        gravity,
+        right,
+    )
+    _set_boundary_mhd_3d(
+        U_new,
+        br_new,
+        bt_new,
+        bn_new,
+        bc,
+        rope[0],
+        rope[1],
+        omega,
+        r,
+        r_int,
+        cos_lat,
+        left,
+        right,
+        gamma,
+    )
+
+
+@njit(cache=NUMBA_CACHE)
+def _run_mhd_3d(
+    U,
+    br_f,
+    bt_f,
+    bn_f,
+    time,
+    t_grid,
+    n_skip,
+    bc_times,
+    bc_v,
+    bc_rho,
+    bc_T,
+    bc_br,
+    ropes,
+    omega,
+    gravity,
+    r,
+    r_int,
+    A,
+    V,
+    min_dx,
+    lon,
+    dphi,
+    lat_edges,
+    cos_lat,
+    cos_face,
+    dsin,
+    dlat,
+    left,
+    right,
+    gamma,
+    cfl,
+    use_plm,
+    rk2,
+    out,
+):
+    """Advance the volume through every output time.
+
+    Parameters
+    ----------
+    U, br_f, bt_f, bn_f : ndarray
+        Conserved states and face fields, updated in place.
+    time : float
+        Initial time, in s.
+    t_grid : ndarray
+        Output times, in s.
+    n_skip : int
+        Number of leading output times that are not stored.
+    bc_times, bc_v, bc_rho, bc_T, bc_br : ndarray
+        Inner-boundary sample times, and samples in SI units with shape
+        (nlon, nlat, len(bc_times)).
+    ropes : ndarray
+        The flux ropes, as for :func:`_rope_potential_3d`, with shape (n, 11).
+    omega : float
+        Rotation rate of the Sun, in rad/s.
+    gravity : bool
+        Whether to include the gravity of the Sun.
+    r, r_int, A, V : ndarray
+        Cell-centre radii, interface radii, interface areas and cell volumes.
+    min_dx : float
+        Smallest radial cell width.
+    lon : ndarray
+        Longitude of each cell centre, in rad.
+    dphi : float
+        Cell width in longitude, in rad.
+    lat_edges, cos_lat, cos_face, dsin, dlat : ndarray
+        Latitude geometry.
+    left, right : ndarray
+        Index of the cell on each side of every longitude, or -1 at an open side.
+    gamma, cfl : float
+        Adiabatic index and CFL number.
+    use_plm, rk2 : bool
+        PLM reconstruction and RK2 integration switches.
+    out : ndarray
+        Plasma and field at each kept output time, as for :func:`_mhd_snapshot_3d`.
+
+    Returns
+    -------
+    float
+        Final simulation time, in s.
+    """
+    nlon, nlat, nr = U.shape[0], U.shape[1], U.shape[2]
+    nt = t_grid.size
+    U1 = np.empty_like(U)
+    U2 = np.empty_like(U)
+    br_1, br_2 = br_f.copy(), br_f.copy()
+    bt_1, bt_2 = bt_f.copy(), bt_f.copy()
+    bn_1, bn_2 = bn_f.copy(), bn_f.copy()
+    q = np.empty((nlon, nlat, nr, 8))
+    flux_r = np.zeros((nlon, nlat, nr + 1, 7))
+    flux_lon = np.zeros((nlat, nr, 2 * nlon, 7))
+    flux_lat = np.zeros((nlon, nr, nlat + 1, 7))
+    en = np.zeros((2 * nlon, nlat, nr + 1))
+    et = np.zeros((nlon, nlat + 1, nr + 1))
+    er = np.zeros((2 * nlon, nlat + 1, nr))
+    bc = np.zeros((nlon, nlat, 5))
+    an_old = np.zeros((2 * nlon, nlat))
+    at_old = np.zeros((nlon, nlat + 1))
+    an = np.zeros((2 * nlon, nlat))
+    at = np.zeros((nlon, nlat + 1))
+    br_rope = np.zeros((nlon, nlat))
+    bt_rope = np.zeros((2 * nlon, nlat))
+    bn_rope = np.zeros((nlon, nlat + 1))
+    en_rope = np.zeros((2 * nlon, nlat))
+    et_rope = np.zeros((nlon, nlat + 1))
+    gn = np.zeros((2 * nlon, nlat))
+    gt = np.zeros((nlon, nlat + 1))
+    _rope_boundary_3d(
+        time,
+        ropes,
+        r,
+        r_int,
+        lon,
+        dphi,
+        lat_edges,
+        cos_face,
+        dsin,
+        dlat,
+        right,
+        an_old,
+        at_old,
+        gn,
+        gt,
+        br_rope,
+        bt_rope,
+        bn_rope,
+    )
+
+    # A direction with a single cell has no neighbours, and so sets no limit
+    inv_arc = np.zeros((nlat, nr))
+    inv_lat = np.zeros((nlat, nr))
+    for k in range(nlat):
+        for i in range(nr):
+            inv_r = 0.5 * (A[i + 1] - A[i]) / V[i]
+            if nlon > 1:
+                inv_arc[k, i] = inv_r * dlat[k] / (dphi * dsin[k])
+            if nlat > 1:
+                inv_lat[k, i] = inv_r / dlat[k]
+
+    t_idx = 0
+    while t_idx < nt:
+        target_time = t_grid[t_idx]
+        while time < target_time - 1e-5:
+            _primitives_mhd_3d(U, br_f, bt_f, bn_f, r, r_int, cos_lat, right, gamma, q)
+            dt = _get_dt_mhd_3d(q, min_dx, inv_arc, inv_lat, gamma, cfl)
+            if time + dt > target_time:
+                dt = target_time - time
+
+            # Inner boundary at the end of the step, with the flux ropes that are
+            # carried in through it
+            _boundary_state_mhd_3d(time + dt, bc_times, bc_v, bc_rho, bc_T, bc_br, bc)
+            if ropes.shape[0]:
+                _rope_boundary_3d(
+                    time + dt,
+                    ropes,
+                    r,
+                    r_int,
+                    lon,
+                    dphi,
+                    lat_edges,
+                    cos_face,
+                    dsin,
+                    dlat,
+                    right,
+                    an,
+                    at,
+                    gn,
+                    gt,
+                    br_rope,
+                    bt_rope,
+                    bn_rope,
+                )
+                en_rope[:, :] = gn - (an - an_old) / dt
+                et_rope[:, :] = gt - (at - at_old) / dt
+                an_old[:, :] = an
+                at_old[:, :] = at
+            for j in range(nlon):
+                for k in range(nlat):
+                    bc[j, k, 4] = br_rope[j, k]
+            _boundary_field_mhd_3d(
+                bc,
+                br_f,
+                en_rope,
+                et_rope,
+                omega,
+                r,
+                r_int,
+                cos_lat,
+                cos_face,
+                dsin,
+                dlat,
+                dphi,
+                dt,
+                left,
+                right,
+                en,
+                et,
+            )
+            rope = (bt_rope, bn_rope)
+
+            _step_euler_mhd_3d(
+                U,
+                br_f,
+                bt_f,
+                bn_f,
+                U1,
+                br_1,
+                bt_1,
+                bn_1,
+                bc,
+                rope,
+                omega,
+                r,
+                r_int,
+                A,
+                V,
+                dphi,
+                cos_lat,
+                cos_face,
+                dsin,
+                dlat,
+                dt,
+                gamma,
+                use_plm,
+                gravity,
+                left,
+                right,
+                q,
+                flux_r,
+                flux_lon,
+                flux_lat,
+                en,
+                et,
+                er,
+            )
+            if rk2:
+                # Heun's method: average the state with the result of two Euler steps
+                _primitives_mhd_3d(
+                    U1, br_1, bt_1, bn_1, r, r_int, cos_lat, right, gamma, q
+                )
+                _step_euler_mhd_3d(
+                    U1,
+                    br_1,
+                    bt_1,
+                    bn_1,
+                    U2,
+                    br_2,
+                    bt_2,
+                    bn_2,
+                    bc,
+                    rope,
+                    omega,
+                    r,
+                    r_int,
+                    A,
+                    V,
+                    dphi,
+                    cos_lat,
+                    cos_face,
+                    dsin,
+                    dlat,
+                    dt,
+                    gamma,
+                    use_plm,
+                    gravity,
+                    left,
+                    right,
+                    q,
+                    flux_r,
+                    flux_lon,
+                    flux_lat,
+                    en,
+                    et,
+                    er,
+                )
+                _average_mhd_3d(U, U2, br_f, br_2, bt_f, bt_2, bn_f, bn_2)
+                _set_boundary_mhd_3d(
+                    U,
+                    br_f,
+                    bt_f,
+                    bn_f,
+                    bc,
+                    bt_rope,
+                    bn_rope,
+                    omega,
+                    r,
+                    r_int,
+                    cos_lat,
+                    left,
+                    right,
+                    gamma,
+                )
+            else:
+                U[:] = U1
+                br_f[:] = br_1
+                bt_f[:] = bt_1
+                bn_f[:] = bn_1
+            time += dt
+
+        if t_idx >= n_skip:
+            _primitives_mhd_3d(U, br_f, bt_f, bn_f, r, r_int, cos_lat, right, gamma, q)
+            _mhd_snapshot_3d(q, t_idx - n_skip, out)
+        t_idx += 1
+    return time
+
+
+@njit(cache=NUMBA_CACHE, parallel=True)
+def _average_mhd_3d(U, U2, br_f, br_2, bt_f, bt_2, bn_f, bn_2):
+    """Average the state with the result of two Euler steps, in place.
+
+    Parameters
+    ----------
+    U, U2, br_f, br_2, bt_f, bt_2, bn_f, bn_2 : ndarray
+        Conserved states and face fields at the start of the step and after two Euler
+        steps. The first of each pair is updated.
+
+    Returns
+    -------
+    None
+    """
+    for j_ in prange(U.shape[0]):
+        j = np.int64(j_)
+        for k in range(U.shape[1]):
+            for i in range(U.shape[2]):
+                for m in range(U.shape[3]):
+                    U[j, k, i, m] = 0.5 * (U[j, k, i, m] + U2[j, k, i, m])
+            for i in range(br_f.shape[2]):
+                br_f[j, k, i] = 0.5 * (br_f[j, k, i] + br_2[j, k, i])
+        for g in range(bn_f.shape[1]):
+            for i in range(bn_f.shape[2]):
+                bn_f[j, g, i] = 0.5 * (bn_f[j, g, i] + bn_2[j, g, i])
+    for f_ in prange(bt_f.shape[0]):
+        f = np.int64(f_)
+        for k in range(bt_f.shape[1]):
+            for i in range(bt_f.shape[2]):
+                bt_f[f, k, i] = 0.5 * (bt_f[f, k, i] + bt_2[f, k, i])
+
+
+class MHDSolver3D(CompressibleSolver3D):
+    """Ideal-MHD solver for a volume of radius, longitude and latitude.
+
+    The plasma is solved as for :class:`CompressibleSolver3D`, in the frame of the
+    distant stars. The magnetic field is held as Br on the radial faces of the cells,
+    Bt on their longitude faces and Bn on their latitude faces, and advanced by
+    constrained transport, which keeps its divergence at zero to rounding error. The
+    inner boundary rotates with the Sun: Br there is set at each column, and Bt is
+    that of a Parker spiral. Cone CMEs can carry Gold-Hoyle flux ropes in through the
+    boundary.
+
+    The loops over the volume run on all the cores that Numba is allowed to use.
+
+    Parameters
+    ----------
+    r_grid : array-like
+        Cell-centre radii, in m.
+    lat_edges : array-like
+        Latitudes of the faces between the rows of cells, in rad, increasing and
+        short of the poles.
+    nlon : int
+        Number of longitudes.
+    gamma : float
+        Adiabatic index.
+    cfl : float or None
+        CFL number. None uses the solver default.
+    reconstruction : {"plm", "pcm"}
+        Spatial reconstruction.
+    time_integration : {"rk2", "euler"}
+        Time integration.
+    lon : array-like or None
+        Longitudes of the cell centres, in rad, for a range of longitudes with open
+        sides. None gives nlon longitudes evenly spaced round the Sun.
+    dphi : float or None
+        Cell width in longitude, in rad, for a range with open sides.
+    omega : float
+        Rotation rate of the Sun, in rad/s.
+    gravity : bool
+        Whether to include the gravity of the Sun.
+    """
+
+    def __init__(
+        self,
+        r_grid,
+        lat_edges,
+        nlon,
+        gamma=1.5,
+        cfl=None,
+        reconstruction="plm",
+        time_integration="rk2",
+        lon=None,
+        dphi=None,
+        omega=0.0,
+        gravity=False,
+    ):
+        super().__init__(
+            r_grid,
+            lat_edges,
+            nlon,
+            gamma=gamma,
+            cfl=cfl,
+            reconstruction=reconstruction,
+            time_integration=time_integration,
+            lon=lon,
+            dphi=dphi,
+        )
+        self.omega = float(omega)
+        self.gravity = bool(gravity)
+        self.br_faces = np.zeros((self.nlon, self.nlat, self.nr + 1))
+        self.bt_faces = np.zeros((2 * self.nlon, self.nlat, self.nr))
+        self.bn_faces = np.zeros((self.nlon, self.nlat + 1, self.nr))
+
+    def divergence(self):
+        """Return the divergence of the magnetic field in each cell.
+
+        Returns
+        -------
+        ndarray
+            Divergence, in T/m, with shape (nlon, nlat, nr).
+        """
+        lo = self.r_int[:-1]
+        hi = self.r_int[1:]
+        dlat = self.dlat[None, :, None]
+        dsin = self.dsin[None, :, None]
+        high = np.where(self.right >= 0, self.right, self.nlon + np.arange(self.nlon))
+        radial = (
+            hi**2 * self.br_faces[:, :, 1:] - lo**2 * self.br_faces[:, :, :-1]
+        ) * (self.dphi * dsin)
+        across = (
+            0.5
+            * (hi**2 - lo**2)
+            * (self.bt_faces[high] - self.bt_faces[: self.nlon])
+            * dlat
+        )
+        cos_face = self.cos_face[None, :, None]
+        north = (
+            0.5
+            * (hi**2 - lo**2)
+            * self.dphi
+            * (
+                cos_face[:, 1:] * self.bn_faces[:, 1:]
+                - cos_face[:, :-1] * self.bn_faces[:, :-1]
+            )
+        )
+        return (radial + across + north) / ((hi**3 - lo**3) / 3.0 * self.dphi * dsin)
+
+    def solve(
+        self, t_grid, v_bc, rho_bc, T_bc, bc_times, br_bc=None, ropes=None, n_skip=0
+    ):
+        """Advance the volume through the output times.
+
+        Parameters
+        ----------
+        t_grid : array-like
+            Output times, in s.
+        v_bc, rho_bc, T_bc : array-like
+            Inner-boundary radial velocity (m/s), density (kg/m^3) and temperature (K),
+            with shape (len(bc_times), nlat, nlon).
+        bc_times : array-like
+            Sample times of the boundary conditions, in s.
+        br_bc : array-like or None
+            Inner-boundary Br, in T, with the same shape. None for no field.
+        ropes : array-like or None
+            Gold-Hoyle flux ropes, one row each: launch time (s), longitude and
+            latitude of the CME (rad), radius and thickness of its sphere (m), the
+            speed of the sphere through the boundary (m/s), the radius of the
+            boundary (m), the axial field (T), tilt from east towards north (rad),
+            handedness (+1 or -1) and twist.
+        n_skip : int
+            Number of leading output times that are not stored.
+
+        Returns
+        -------
+        dict
+            Output times, radii, and the radial velocity ``v``, density ``rho``,
+            temperature ``T``, velocities ``vt`` and ``vn``, and fields ``br``, ``bt``
+            and ``bn``, each with shape (nlat, nt, nr, nlon), in SI units.
+        """
+        t_grid = np.ascontiguousarray(t_grid, dtype=float)
+        bc_times = np.ascontiguousarray(bc_times, dtype=float)
+        if bc_times.ndim != 1 or np.any(np.diff(bc_times) <= 0):
+            raise ValueError("bc_times must be one-dimensional and strictly increasing")
+        shape = (bc_times.size, self.nlat, self.nlon)
+        if br_bc is None:
+            br_bc = np.zeros(shape)
+        boundary = []
+        for name, value in (
+            ("v_bc", v_bc),
+            ("rho_bc", rho_bc),
+            ("T_bc", T_bc),
+            ("br_bc", br_bc),
+        ):
+            value = np.asarray(value, dtype=float)
+            if value.shape != shape:
+                raise ValueError(f"{name} must have shape {shape}")
+            if not np.all(np.isfinite(value)):
+                raise ValueError("The inner-boundary samples must be finite")
+            # One contiguous row of samples per column
+            boundary.append(np.ascontiguousarray(value.transpose(2, 1, 0)))
+        ropes = np.zeros((0, 11)) if ropes is None else np.asarray(ropes, dtype=float)
+        ropes = np.ascontiguousarray(np.atleast_2d(ropes).reshape(-1, 11))
+
+        # Initial state: power-law scaling of each column's boundary state
+        v0, rho0, T0, br0 = (
+            np.apply_along_axis(
+                lambda row: np.interp(t_grid[0], bc_times, row), 2, samples
+            )
+            for samples in boundary
+        )
+        r_ratio = self.r[0] / self.r
+        rho = rho0[:, :, None] * r_ratio**2
+        v = v0[:, :, None] * np.ones(self.nr)
+        temperature = T0[:, :, None] * r_ratio ** (2 * (self.gamma - 1))
+        p = np.maximum(rho * K_B_SI * temperature / M_P_SI, SMALL_P)
+        br = br0[:, :, None] * r_ratio**2
+        self.U[:] = 0.0
+        self.U[..., 0] = rho
+        self.U[..., 1] = rho * v
+        self.U[..., 2] = p / (self.gamma - 1.0) + 0.5 * rho * v**2 + br**2 / (2.0 * MU0)
+        self.br_faces[:] = br0[:, :, None] * (self.r[0] / self.r_int) ** 2
+        self.bt_faces[:] = 0.0
+        self.bn_faces[:] = 0.0
+        self.time = t_grid[0]
+
+        out = np.zeros((self.nlat, 8, len(t_grid) - n_skip, self.nr, self.nlon))
+        self.time = _run_mhd_3d(
+            self.U,
+            self.br_faces,
+            self.bt_faces,
+            self.bn_faces,
+            self.time,
+            t_grid,
+            n_skip,
+            bc_times,
+            *boundary,
+            ropes,
+            self.omega,
+            self.gravity,
+            self.r,
+            self.r_int,
+            self.A,
+            self.V,
+            self.min_dx,
+            np.ascontiguousarray(self.lon, dtype=float),
+            self.dphi,
+            self.lat_edges,
+            self.cos_lat,
+            self.cos_face,
+            self.dsin,
+            self.dlat,
+            self.left,
+            self.right,
+            self.gamma,
+            self.cfl,
+            self.reconstruction == "plm",
+            self.time_integration == "rk2",
+            out,
+        )
+        results = {"t": t_grid[n_skip:], "r": self.r}
+        for k, name in enumerate(("v", "rho", "T", "vt", "vn", "br", "bt", "bn")):
+            results[name] = out[:, k]
         results["solver_info"] = {
             "reconstruction": self.reconstruction,
             "time_integration": self.time_integration,

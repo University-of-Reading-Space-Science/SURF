@@ -12,6 +12,7 @@ from surf.surf_mhd import (
     MU0,
     MHDSolver,
     MHDSolver2D,
+    MHDSolver3D,
     _boundary_field_mhd_2d,
     _conserved,
     _fast_speed,
@@ -20,8 +21,10 @@ from surf.surf_mhd import (
     _primitive,
     _primitives_mhd_2d,
     _rhs,
+    _rope_field_3d,
     _step_euler_mhd_2d,
     gold_hoyle_boundary,
+    gold_hoyle_volume,
     normalize_boundary,
 )
 from surf.surf_solvers import K_B_SI, M_P_SI, CompressibleSolver2D, create_solver
@@ -949,3 +952,299 @@ def test_surf_mhd_2d_balanced_flux_rope_changes_the_cme_less():
     # A rope too strong to balance is reported
     with pytest.warns(UserWarning, match="pressure balance"):
         arrival(flux_rope_field=800 * u.nT)
+
+
+# ----------------------------------------------------------------------------
+# The 3D MHD solver
+# ----------------------------------------------------------------------------
+
+
+def solve_volume(solver, br, v=4e5, days=2.0):
+    """Run the 3D solver with a wind and a field that rotate with the Sun.
+
+    ``v`` and ``br`` give the boundary speed and Br as functions of Carrington
+    longitude and latitude, or ``v`` a constant.
+    """
+    bc_times = np.linspace(0.0, (days + 0.5) * 86400, 400)
+    lat = np.arcsin(
+        0.5 * (np.sin(solver.lat_edges[1:]) + np.sin(solver.lat_edges[:-1]))
+    )
+    carrington = solver.lon[None, None, :] - solver.omega * bc_times[:, None, None]
+    lat = lat[None, :, None]
+    shape = (bc_times.size, solver.nlat, solver.nlon)
+    speed = v(carrington, lat) if callable(v) else v
+    return solver.solve(
+        np.linspace(0.0, days * 86400, 3),
+        speed * np.ones(shape),
+        np.full(shape, 1e-18),
+        np.full(shape, 2e6),
+        bc_times,
+        br_bc=br(carrington, lat) * np.ones(shape),
+    )
+
+
+def test_mhd_3d_thin_band_about_the_equator_is_the_2d_solution():
+    r = np.arange(21.5, 80.1, 1.5) * R_SUN
+    band = MHDSolver3D(r, np.radians([-0.5, 0.5]), 16, cfl=0.7, omega=OMEGA_SUN)
+    plane = MHDSolver2D(r, 16, cfl=0.7, omega=OMEGA_SUN)
+    speed = lambda lon, lat: 4.5e5 + 1.5e5 * np.cos(lon)
+    field = lambda lon, lat: 3e-7 * np.tanh(3 * np.sin(lon))
+    volume = solve_volume(band, field, v=speed)
+    bc_times = np.linspace(0.0, 2.5 * 86400, 400)
+    carrington = plane.lon[None, :] - OMEGA_SUN * bc_times[:, None]
+    ones = np.ones((bc_times.size, 16))
+    flat = plane.solve(
+        np.linspace(0.0, 2 * 86400, 3),
+        speed(carrington, 0) * ones,
+        np.full_like(ones, 1e-18),
+        np.full_like(ones, 2e6),
+        bc_times,
+        br_bc=field(carrington, 0) * ones,
+    )
+    # The band differs from the plane by the curvature of its one degree of latitude
+    for key in ("v", "rho", "T", "vt", "br", "bt"):
+        np.testing.assert_allclose(
+            volume[key][0], flat[key], rtol=0, atol=2e-4 * np.abs(flat[key]).max()
+        )
+    assert not volume["vn"].any() and not volume["bn"].any()
+    assert np.abs(band.divergence()[:, :, 1:] * r[1:] / 3e-7).max() < 1e-11
+
+
+def test_mhd_3d_winds_the_field_into_the_parker_spiral_at_every_latitude():
+    r = np.arange(21.5, 80.1, 1.5) * R_SUN
+    solver = MHDSolver3D(r, np.radians(np.linspace(-40, 40, 17)), 8, omega=OMEGA_SUN)
+    result = solve_volume(solver, lambda lon, lat: 3e-7 + 0 * lon, days=2.5)
+    v, vt, vn, br, bt, bn = (
+        result[key][:, -1] for key in ("v", "vt", "vn", "br", "bt", "bn")
+    )
+    # In the frame that rotates with the Sun, the field lies along the flow. The open
+    # sides in latitude are less accurate.
+    lat = np.arcsin(
+        0.5 * (np.sin(solver.lat_edges[1:]) + np.sin(solver.lat_edges[:-1]))
+    )
+    rotation = OMEGA_SUN * r[None, :, None] * np.cos(lat)[:, None, None]
+    spiral = (vt - rotation) * br / v
+    np.testing.assert_allclose(bt[4:-4, 1:], spiral[4:-4, 1:], rtol=3e-3)
+    np.testing.assert_allclose(bt[:, 1:], spiral[:, 1:], rtol=4e-2)
+    np.testing.assert_allclose(
+        bn[:, 1:], (vn * br / v)[:, 1:], rtol=0, atol=2e-2 * np.abs(bt).max()
+    )
+    # The solution is mirrored about the equator, but for the choices of the upwind
+    # edge fields where the flow across a face is zero, and the field has no divergence
+    np.testing.assert_allclose(v[::-1], v, rtol=1e-6)
+    np.testing.assert_allclose(vn[::-1], -vn, rtol=0, atol=1e-3 * np.abs(vn).max())
+    assert np.abs(solver.divergence()[:, :, 1:] * r[1:] / 3e-7).max() < 1e-11
+
+
+def test_mhd_3d_latitudes_are_the_2d_longitudes_turned_on_their_side():
+    """A plane of radius and latitude near the equator is a plane of the 2D solver."""
+    r = np.linspace(30, 80, 50) * R_SUN
+    edges = np.radians(np.linspace(-6, 6, 21))
+    centres = 0.5 * (edges[1:] + edges[:-1])
+    bc_times = np.linspace(0, 2 * 86400, 200)
+    pulse = np.exp(
+        -(((centres[None, :] - np.radians(1.5)) / np.radians(1.5)) ** 2)
+        - ((bc_times[:, None] - 0.4 * 86400) / (0.15 * 86400)) ** 2
+    )
+    v = 4e5 * (1 + pulse)
+    rho = 1e-18 * (1 + 3 * pulse)
+    T = np.full_like(v, 1e5)
+    br = np.full_like(v, 4e-7)
+    t_out = np.array([0.0, 1.5 * 86400])
+    flat = MHDSolver2D(r, 20, lon=centres, dphi=np.radians(0.6))
+    flat = flat.solve(t_out, v, rho, T, bc_times, br_bc=br)
+    side = MHDSolver3D(r, edges, 1, lon=np.zeros(1), dphi=np.radians(0.3))
+    side = side.solve(
+        t_out, v[..., None], rho[..., None], T[..., None], bc_times, br_bc=br[..., None]
+    )
+    # Latitude takes the place of longitude: n of t, t of -n
+    for key_3d, key_2d, sign in (
+        ("v", "v", 1),
+        ("rho", "rho", 1),
+        ("br", "br", 1),
+        ("vn", "vt", 1),
+        ("bn", "bt", 1),
+    ):
+        turned = sign * side[key_3d][:, -1, :, 0].T
+        scale = np.abs(flat[key_2d][-1]).max()
+        assert scale > 0
+        np.testing.assert_allclose(turned, flat[key_2d][-1], rtol=0, atol=2e-2 * scale)
+    assert np.abs(flat["vt"][-1]).max() > 300
+    assert not side["bt"].any() and not side["vt"].any()
+
+
+@pytest.mark.parametrize("tilt", [0, 90])
+def test_mhd_3d_carries_a_flux_rope_out_without_changing_it(tilt):
+    """Far from the Sun, in a uniform wind, a weak rope moves out with the plasma."""
+    step = 0.3
+    r = (20000.0 + step * np.arange(40)) * R_SUN
+    n, dphi = 30, step / 20000
+    lon = dphi * (np.arange(n) - (n - 1) / 2)
+    edges = dphi * (np.arange(n + 1) - n / 2)
+    solver = MHDSolver3D(r, edges, n, lon=lon, dphi=dphi)
+    v, radius, b0 = 4e5, 4 * R_SUN, 1e-11
+    face = solver.r_int[1]
+    ropes = [[0.0, 0.0, 0.0, radius, 0.0, v, face, b0, np.radians(tilt), 1.0, 1.5]]
+    bc_times = np.linspace(0, 1e5, 50)
+    shape = (bc_times.size, n, n)
+    end = (2 * radius + 2 * R_SUN) / v
+    result = solver.solve(
+        np.array([0, end]),
+        np.full(shape, v),
+        np.full(shape, 1e-21),
+        np.full(shape, 1e5),
+        bc_times,
+        ropes=np.array(ropes),
+    )
+    assert np.abs(solver.divergence()[:, :, 1:]).max() * step * R_SUN / b0 < 1e-10
+
+    # The rope as it left the boundary
+    lat = np.arcsin(0.5 * (np.sin(edges[1:]) + np.sin(edges[:-1])))
+    expected = np.zeros((3, n, r.size, n))
+    for k in range(n):
+        for i in range(r.size):
+            for j in range(n):
+                time = end - (r[i] - face) / v
+                expected[:, k, i, j] = _rope_field_3d(
+                    face, lon[j], lat[k], time, np.array(ropes)
+                )
+    field = np.array([result[key][:, -1] for key in ("br", "bt", "bn")])
+    error = np.sqrt(((field - expected) ** 2).sum() / (expected**2).sum())
+    assert error < 0.2
+    # The axial field, along t or n, keeps nearly all its strength
+    axial = field[1 if tilt == 0 else 2]
+    assert 0.9 * b0 < axial.max() < 1.05 * b0
+    assert np.abs(field).max() < 1.05 * b0
+
+
+def test_gold_hoyle_volume_balances_its_ropes_with_a_uniform_pressure_drop():
+    cme = s.ConeCME(
+        t_launch=0 * u.s,
+        width=60 * u.deg,
+        flux_rope_field=200 * u.nT,
+        flux_rope_tilt=30 * u.deg,
+        flux_rope_handedness=-1,
+        flux_rope_twist=2.0,
+    )
+    cme.longitude_surf = 0.2 * u.rad
+    params = np.array([cme.parameter_array(None)])
+    middle = 0.5 * cme.fixed_duration.to_value(u.s)
+    lon = np.linspace(-0.4, 0.8, 61)
+    lat = np.linspace(-0.6, 0.6, 31)
+    ropes, field, pressure = gold_hoyle_volume(
+        params, np.array([-1.0, middle]), lon, lat
+    )
+    np.testing.assert_allclose(
+        ropes,
+        [
+            [
+                0,
+                0.2,
+                0,
+                cme.radius.to_value(u.m),
+                cme.thickness.to_value(u.m),
+                (2 * cme.radius + cme.thickness).to_value(u.m)
+                / cme.fixed_duration.to_value(u.s),
+                cme.initial_height.to_value(u.m),
+                200e-9,
+                np.radians(30),
+                -1,
+                2,
+            ]
+        ],
+    )
+    # Nothing before the CME, or beyond its cone
+    assert not field[0].any() and not pressure[0].any()
+    angle = np.arccos(np.cos(lat)[:, None] * np.cos(lon - 0.2)[None, :])
+    assert not field[1, angle > np.radians(30.5)].any()
+    # The force-free core needs the drop of the field at its edge, and the shell less
+    drop = (200e-9) ** 2 / (2 * MU0 * 5)
+    assert pressure[1].max() == pytest.approx(drop)
+    assert np.all(pressure[1] <= drop * (1 + 1e-12))
+    np.testing.assert_allclose(field[1, pressure[1] > 0], 200e-9)
+
+
+def make_volume_model(**kwargs):
+    """Return a small SURF3d model of a wedge about Earth and the equator."""
+    map_lat = np.linspace(-np.pi / 2, np.pi / 2, 19) * u.rad
+    map_lon = np.linspace(0, 2 * np.pi, 37) * u.rad
+    settings = {
+        "v_map": (
+            400.0 + 100 * np.sin(map_lon.value)[None, :] + 0 * map_lat.value[:, None]
+        )
+        * (u.km / u.s),
+        "v_map_lat": map_lat,
+        "v_map_long": map_lon,
+        "cr_num": 2080,
+        "cr_lon_init": 180 * u.deg,
+        "latitude_min": -40 * u.deg,
+        "latitude_max": 40 * u.deg,
+        "lon_start": 320 * u.deg,
+        "lon_stop": 40 * u.deg,
+        "r_min": 21.5 * u.solRad,
+        "r_max": 100 * u.solRad,
+        "simtime": 1 * u.day,
+        "dt_scale": 8,
+        "nlon": 32,
+        "nlat": 15,
+        "frame": "sidereal",
+        "solver": "mhd-3d",
+        "mhd_boundary": {"br": 250 * u.nT},
+    }
+    settings.update(kwargs)
+    return s.SURF3d(**settings)
+
+
+def test_surf3d_mhd_3d_carries_a_flux_rope_in_a_cme(tmp_path):
+    map_lat = np.linspace(-np.pi / 2, np.pi / 2, 19)
+    # A map of Br with opposite field in the two hemispheres
+    br_map = 250 * np.tanh(5 * map_lat)[:, None] * np.ones(37) * u.nT
+    cme = s.ConeCME(
+        t_launch=0.1 * u.day,
+        width=40 * u.deg,
+        v=1000 * (u.km / u.s),
+        thickness=5 * u.solRad,
+        flux_rope_field=200 * u.nT,
+        flux_rope_tilt=90 * u.deg,
+    )
+    volume = make_volume_model(mhd_boundary={"br": br_map})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        volume.solve([cme])
+    planes = volume.SURFlat
+    assert len(planes) > 5
+    for plane in planes:
+        assert plane.bn_grid.shape == plane.v_grid.shape
+        assert plane.br_grid.unit == u.T
+
+    # Each latitude has the field of its own part of the map
+    south, north = planes[0], planes[-1]
+    assert np.all(south.br_grid[0, 1:] < 0) and np.all(north.br_grid[0, 1:] > 0)
+    equator = planes[len(planes) // 2]
+    axis = np.argmin(np.abs(equator.lon - equator.cmes[0].longitude_surf))
+    # The axis of the rope points north, and its field closes round the core
+    bn = equator.bn_grid[:, :, axis]
+    assert bn.max() > 50 * u.nT
+    assert -bn.min() < bn.max()
+    # The CME drives plasma north and south
+    vn = np.stack([plane.vn_grid.value for plane in planes])
+    assert vn[-1].max() > 20 and vn[0].min() < -20
+
+    # One latitude of the run can be saved and loaded
+    equator._data_dir_ = str(tmp_path)
+    loaded, _ = s.load_SURF_run(equator.save(tag="volume"))
+    for name in ("v_grid", "br_grid", "bt_grid", "bn_grid"):
+        np.testing.assert_array_equal(
+            getattr(loaded, name).value, getattr(equator, name).value
+        )
+
+
+def test_surf3d_mhd_3d_rejects_boundaries_it_does_not_support():
+    with pytest.raises(ValueError, match="br alone"):
+        make_volume_model(mhd_boundary={"br": 250 * u.nT, "bn": 5 * u.nT})
+    with pytest.raises(ValueError, match="shape of v_map"):
+        make_volume_model(mhd_boundary={"br": np.ones((3, 3)) * u.nT})
+    with pytest.raises(ValueError, match="mhd-3d"):
+        make_volume_model(
+            solver="hydro-3d", mhd_boundary={"br": np.ones((19, 37)) * u.nT}
+        )

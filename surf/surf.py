@@ -401,7 +401,7 @@ class ConeCME:
             label: Optional string label for the CME.
             flux_rope_field: Axial field at the axis of a Gold-Hoyle flux rope that fills the
                              CME, at the inner boundary. Zero (default) for no flux rope. Only
-                             the 'mhd-2d' solver uses the flux rope.
+                             the 'mhd-2d' and 'mhd-3d' solvers use the flux rope.
             flux_rope_tilt: Angle of the axis of the flux rope from the direction of
                             increasing longitude, towards the north. 90 degrees puts the
                             axis along north, 0 along the solar equator.
@@ -986,6 +986,8 @@ class SURF:
                                ConeCME).
                                Adds vn_grid to the outputs of 'hydro-2d' and 'mhd', and has
                                the same requirements as 'hydro-2d'.
+                     'mhd-3d': Ideal MHD as 'mhd-2d', in radius, longitude and latitude, run
+                               through SURF3d with the needs of 'hydro-3d'.
             spinup: If True (default), run a spin-up period before t = 0 so the solar wind fills
                     the domain. Set False to start at t = 0 with no spin-up, which is only
                     meaningful with an initial state from set_initial_state(); otherwise the
@@ -1009,7 +1011,8 @@ class SURF:
                           (nt,) or (nt, number of solved longitudes). See docs/mhd.md.
                           For 'mhd-2d', br and bn are scalars or Carrington maps of length
                           nlon, and there is no bt or time: bt follows from the rotation of
-                          the Sun.
+                          the Sun. For 'mhd-3d', br alone, as a scalar or a Carrington map of
+                          length nlon.
             mhd_gravity: Include solar gravity in MHD momentum and energy (default False).
             tracers_2d: If True, the CME, HCS and streakline tracers of the 'hydro-2d' solver
                         move through the plane with the plasma, and their longitudes are
@@ -1041,7 +1044,7 @@ class SURF:
         self.solver_3d = solver.endswith("-3d")
 
         # Auto-determine compressible mode based on solver choice
-        self.mhd = solver in ("mhd", "mhd-pcm", "mhd-2d")
+        self.mhd = solver in ("mhd", "mhd-pcm", "mhd-2d", "mhd-3d")
         compressible = self.mhd or solver in (
             "hydro",
             "hydro-pui",
@@ -1302,8 +1305,16 @@ class SURF:
             from surf.surf_mhd import normalize_boundary
 
             self.mhd_boundary = normalize_boundary(
-                mhd_boundary, self.nlon_full, self.nlon, planar=self.solver_2d
+                mhd_boundary,
+                self.nlon_full,
+                self.nlon,
+                planar=self.solver_2d or self.solver_3d,
             )
+            if self.solver_3d and np.any(self.mhd_boundary["bn"]):
+                raise ValueError(
+                    f"The '{solver}' solver takes br alone in mhd_boundary: bn is zero at "
+                    "the inner boundary"
+                )
             self._allocate_mhd_grids()
 
         # Initialize density and temperature grids for compressible solver
@@ -1499,12 +1510,12 @@ class SURF:
         if len(cmes) == 0:
             return cmes, None
 
-        if self.solver != "mhd-2d" and any(
+        if self.solver not in ("mhd-2d", "mhd-3d") and any(
             cme.flux_rope_field.value != 0 for cme in cmes
         ):
             warnings.warn(
                 f"The '{self.solver}' solver ignores the flux ropes of CMEs. Only the "
-                "'mhd-2d' solver uses them.",
+                "'mhd-2d' and 'mhd-3d' solvers use them.",
                 stacklevel=3,
             )
 
@@ -2346,12 +2357,18 @@ class SURF:
             )
         return series
 
-    def _plane_mhd_options(self):
+    def _plane_mhd_options(self, volume_ropes=None):
         """
-        Build the magnetic inner boundary and the settings of the 2D MHD solver.
+        Build the magnetic inner boundary and the settings of the 2D or 3D MHD solver.
+        Args:
+            volume_ropes: For the 3D solver, the strength of the field of the flux ropes and
+                          the drop in gas pressure that balances them, at each model time
+                          and longitude of this latitude, from gold_hoyle_volume. None for
+                          the 2D solver, whose ropes are built here.
         Returns:
             Dictionary of the Br and Bn time series at each model longitude (in tesla), the
-            rotation rate of the Sun (in rad/s) and the gravity switch.
+            rotation rate of the Sun (in rad/s) and the gravity switch, with the flux ropes
+            of the 2D solver and any temperature that balances the ropes.
         """
         from surf.surf_mhd import MU0
 
@@ -2363,7 +2380,12 @@ class SURF:
 
         # The flux ropes of the CMEs
         options["rope_flux"] = None
-        if self.cmes and any(cme.flux_rope_field.value != 0 for cme in self.cmes):
+        rope_field = None
+        if volume_ropes is not None:
+            rope_field, pressure = volume_ropes
+            params = np.array([cme.parameter_array(self) for cme in self.cmes])
+            options["temperature"] = self._balance_flux_ropes(pressure, params)
+        elif self.cmes and any(cme.flux_rope_field.value != 0 for cme in self.cmes):
             from surf.surf_mhd import gold_hoyle_boundary
 
             lon = np.atleast_1d(self.lon.to_value(u.rad))
@@ -2403,8 +2425,16 @@ class SURF:
                 self.r[0].to_value(u.m) * self.dlon.to_value(u.rad)
             )
             radial = radial + np.where(self.input_iscme_ts > 0, rope, 0.0)
+        elif rope_field is not None:
+            # The whole field of the ropes, as an upper bound on its radial part
+            radial = np.abs(radial) + np.where(self.input_iscme_ts > 0, rope_field, 0.0)
         radial2 = radial**2 / (MU0 * rho)
-        spiral = options["omega"] * self.r[0].to_value(u.m) / v
+        spiral = (
+            options["omega"]
+            * self.r[0].to_value(u.m)
+            * np.cos(self.latitude.to_value(u.rad))
+            / v
+        )
         normal = np.where(
             (self.input_iscme_ts > 0) | (options["rope_flux"] is None),
             options["bn"],
@@ -3377,14 +3407,17 @@ class SURF3d:
             dr: Radial grid spacing.
             v_max: Maximum model speed, used with dr to set the CFL time step.
             gamma: Effective adiabatic index passed to each SURF model. Defaults to 1.5.
-            solver: SURF solver to use. Defaults to 'huxt'. The 'hydro-3d' solver solves the
-                    latitudes together, so that plasma can flow between them. Its range of
-                    latitudes must stop short of the poles, and has open boundaries at its
-                    two sides. It needs frame='sidereal' and runs on one core.
-            track_cmes: Boolean, whether to track CMEs in the simulation. The 'hydro-3d' solver
-                        adds CMEs at the inner boundary but cannot yet track them, so it sets
-                        this to False.
+            solver: SURF solver to use. Defaults to 'huxt'. The 'hydro-3d' and 'mhd-3d'
+                    solvers solve the latitudes together, so that plasma can flow between
+                    them. Their range of latitudes must stop short of the poles, and has open
+                    boundaries at its two sides. They need frame='sidereal', and run on all
+                    the cores that Numba may use (see numba.set_num_threads).
+            track_cmes: Boolean, whether to track CMEs in the simulation. The 'hydro-3d' and
+                        'mhd-3d' solvers add CMEs at the inner boundary but cannot yet track
+                        them, so they set this to False.
             mhd_boundary: MHD boundary configuration shared by all radial latitude slices.
+                          For 'mhd-3d', br may also be a map with the shape of v_map, which
+                          is interpolated to each latitude as v_map is.
             mhd_gravity: Include solar gravity in each MHD slice.
             frame: String, either 'synodic' or 'sidereal', specifying the rotating frame of
                    reference. Defaults to 'synodic'.
@@ -3404,7 +3437,7 @@ class SURF3d:
         self.lat_edges = np.arcsin(np.clip(sinlat_edges.value, -1, 1)) * u.rad
         self.solver = solver
         self.track_cmes = track_cmes
-        if solver == "hydro-3d":
+        if solver in ("hydro-3d", "mhd-3d"):
             if np.abs(self.lat_edges).max() >= (np.pi / 2) * u.rad:
                 raise ValueError(
                     f"The '{solver}' solver cannot reach the poles. Reduce the range from "
@@ -3435,6 +3468,32 @@ class SURF3d:
             # Interpolate this longitudinal profile to the SURF resolution
             self.v_in.append(np.interp(longs.value, v_map_long.value, vlong) * v_unit)
 
+        # A map of Br at the inner boundary is interpolated to each latitude, as is v_map
+        boundaries = [mhd_boundary] * self.nlat
+        br_map = None if mhd_boundary is None else mhd_boundary.get("br")
+        if br_map is not None and np.ndim(br_map) == 2:
+            if solver != "mhd-3d":
+                raise ValueError(
+                    "A map of br in mhd_boundary needs the 'mhd-3d' solver"
+                )
+            br_map = u.Quantity(br_map, u.T).to_value(u.T)
+            if br_map.shape != v_map.shape:
+                raise ValueError(
+                    "A map of br in mhd_boundary must have the shape of v_map"
+                )
+            boundaries = []
+            for thislat in self.lat:
+                row = [
+                    np.interp(thislat.value, v_map_lat.value, br_map[:, ilong])
+                    for ilong in range(len(v_map_long))
+                ]
+                boundaries.append(
+                    dict(
+                        mhd_boundary,
+                        br=np.interp(longs.value, v_map_long.value, row) * u.T,
+                    )
+                )
+
         # Set up the model at each latitude
         self.SURFlat = []
         for i in range(self.nlat):
@@ -3457,7 +3516,7 @@ class SURF3d:
                     gamma=gamma,
                     solver=solver,
                     track_cmes=self.track_cmes,
-                    mhd_boundary=mhd_boundary,
+                    mhd_boundary=boundaries[i],
                     mhd_gravity=mhd_gravity,
                     frame=frame,
                 )
@@ -3471,7 +3530,7 @@ class SURF3d:
         Returns:
             None
         """
-        if self.solver == "hydro-3d":
+        if self.solver in ("hydro-3d", "mhd-3d"):
             self._solve_volume(cme_list)
             return
         for model in self.SURFlat:
@@ -3502,6 +3561,19 @@ class SURF3d:
                 ("T_bc_K", "input_temp_ts"),
             )
         }
+        mhd_options = None
+        extra_output = {}
+        if first.mhd:
+            mhd_options = self._volume_mhd_options()
+            boundary["T_bc_K"] = np.stack(
+                [
+                    model.input_temp_ts.value if temperature is None else temperature
+                    for model, temperature in zip(
+                        self.SURFlat, mhd_options.pop("temperature"), strict=True
+                    )
+                ],
+                axis=1,
+            )
         grids = solve_volume_compressible(
             **boundary,
             model_time=first.model_time.value,
@@ -3512,12 +3584,49 @@ class SURF3d:
             riemann=_compressible_method_from_solver(self.solver),
             lon=first.lon.to_value(u.rad),
             dlon=first.dlon.to_value(u.rad),
+            mhd_options=mhd_options,
+            extra_output=extra_output,
         )
         units = (first.kms, rho_unit, u.K, first.kms, first.kms)
         names = ("v_grid", "rho_grid", "temp_grid", "vt_grid", "vn_grid")
         for i, model in enumerate(self.SURFlat):
             for name, grid, unit in zip(names, grids, units, strict=True):
                 setattr(model, name, grid[i] << unit)
+            for key, values in extra_output.items():
+                setattr(model, key + "_grid", values[i] << u.T)
+
+    def _volume_mhd_options(self):
+        """
+        Build the magnetic inner boundary and the settings of the 3D MHD solver.
+        Returns:
+            Dictionary of the Br time series at each model time, latitude and longitude (in
+            tesla), the rotation rate of the Sun (in rad/s), the gravity switch, the flux
+            ropes of the CMEs, and for each latitude the temperature that balances the
+            ropes, or None.
+        """
+        from surf.surf_mhd import gold_hoyle_volume
+
+        first = self.SURFlat[0]
+        params = np.array([cme.parameter_array(first) for cme in first.cmes])
+        ropes, field, pressure = gold_hoyle_volume(
+            params.reshape(-1, 20) if params.size else np.zeros((0, 20)),
+            first.model_time.to_value(u.s),
+            np.atleast_1d(first.lon.to_value(u.rad)),
+            self.lat.to_value(u.rad),
+        )
+        latitudes = [
+            model._plane_mhd_options(
+                volume_ropes=(field[:, i], pressure[:, i]) if len(ropes) else None
+            )
+            for i, model in enumerate(self.SURFlat)
+        ]
+        return {
+            "br": np.stack([options["br"] for options in latitudes], axis=1),
+            "omega": latitudes[0]["omega"],
+            "gravity": latitudes[0]["gravity"],
+            "ropes": ropes,
+            "temperature": [options.get("temperature") for options in latitudes],
+        }
 
 
 def surf_constants():
@@ -3563,6 +3672,7 @@ def surf_constants():
         "mhd",
         "mhd-pcm",
         "mhd-2d",
+        "mhd-3d",
     )
 
     boltzmann_constant = 1.380649e-23  # J/K
@@ -4057,6 +4167,7 @@ def _compressible_method_from_solver(solver_name):
         "mhd": "mhd-plm-rk2",
         "mhd-pcm": "mhd-pcm-euler",
         "mhd-2d": "mhd-plm-rk2",
+        "mhd-3d": "mhd-plm-rk2",
         "hydro": "hllc-plm-rk2",
         "hydro-pui": "hllc-plm-rk2",
         "hydro-pcm": "hllc-pcm",
@@ -5115,6 +5226,8 @@ def solve_volume_compressible(
     riemann="hllc-plm-rk2",
     lon=None,
     dlon=None,
+    mhd_options=None,
+    extra_output=None,
 ):
     """Solve the 3D (radius, longitude, latitude) compressible equations.
 
@@ -5141,12 +5254,20 @@ def solve_volume_compressible(
     gamma : float, optional
         Adiabatic index.
     riemann : str, optional
-        Solver configuration: ``'hllc-pcm'``, ``'hllc-plm'`` or ``'hllc-plm-rk2'``.
+        Solver configuration: ``'hllc-pcm'``, ``'hllc-plm'`` or ``'hllc-plm-rk2'``, or
+        ``'mhd-plm-rk2'`` with ``mhd_options``.
     lon : ndarray, optional
         Longitude of each column, in rad, for a limited range of longitudes. The
         default is for the columns to be equally spaced around 360 degrees.
     dlon : float, optional
         Cell width in longitude, in rad. Required with ``lon``.
+    mhd_options : dict, optional
+        For the MHD solver: the inner-boundary Br in T, with the shape of ``v_bc_kms``,
+        the rotation rate of the Sun in rad/s (``omega``), the ``gravity`` switch and
+        the Gold-Hoyle flux ropes (``ropes``) as :class:`MHDSolver3D` takes them.
+    extra_output : dict, optional
+        Filled with the magnetic field ``br``, ``bt`` and ``bn`` in T, with the shape of
+        the outputs, when the solver is MHD.
 
     Returns
     -------
@@ -5155,6 +5276,7 @@ def solve_volume_compressible(
         towards increasing longitude and towards the north in km/s. Each has shape
         (nlat, len(time_out), len(r_grid), nlon).
     """
+    from surf.surf_mhd import MHDSolver3D
     from surf.surf_solvers import CompressibleSolver3D
 
     KM_TO_M = 1e3  # m/km
@@ -5163,25 +5285,38 @@ def solve_volume_compressible(
     t_grid, n_spinup = _compressible_output_times(model_time, time_out, restart=False)
 
     parts = riemann.lower().split("-")
-    solver = CompressibleSolver3D(
-        r_grid * KM_TO_M,
-        lat_edges,
-        v_bc_kms.shape[2],
-        gamma=gamma,
-        cfl=0.7 if "plm" in riemann else 0.8,
-        reconstruction=parts[1] if len(parts) > 1 else "plm",
-        time_integration=parts[2] if len(parts) > 2 else "euler",
-        lon=lon,
-        dphi=dlon,
-    )
-    results = solver.solve(
-        t_grid=t_grid,
-        v_bc=v_bc_kms * KM_TO_M,
-        rho_bc=rho_bc_kgm3,
-        T_bc=T_bc_K,
-        bc_times=model_time,
-        n_skip=n_spinup,
-    )
+    settings = {
+        "gamma": gamma,
+        "cfl": 0.7 if "plm" in riemann else 0.8,
+        "reconstruction": parts[1] if len(parts) > 1 else "plm",
+        "time_integration": parts[2] if len(parts) > 2 else "euler",
+        "lon": lon,
+        "dphi": dlon,
+    }
+    grid = (r_grid * KM_TO_M, lat_edges, v_bc_kms.shape[2])
+    boundary = {
+        "t_grid": t_grid,
+        "v_bc": v_bc_kms * KM_TO_M,
+        "rho_bc": rho_bc_kgm3,
+        "T_bc": T_bc_K,
+        "bc_times": model_time,
+        "n_skip": n_spinup,
+    }
+    if mhd_options is None:
+        results = CompressibleSolver3D(*grid, **settings).solve(**boundary)
+    else:
+        solver = MHDSolver3D(
+            *grid,
+            omega=mhd_options["omega"],
+            gravity=mhd_options["gravity"],
+            **settings,
+        )
+        results = solver.solve(
+            **boundary, br_bc=mhd_options["br"], ropes=mhd_options.get("ropes")
+        )
+        if extra_output is not None:
+            for key in ("br", "bt", "bn"):
+                extra_output[key] = results[key]
 
     # Convert to SURF units in place, as these arrays are large
     for key in ("v", "vt", "vn"):
@@ -5832,7 +5967,7 @@ def load_SURF_run(filepath):
             "dr": dr,
             "v_max": v_max,
         }
-        if solver in ("mhd", "mhd-pcm", "mhd-2d"):
+        if solver in ("mhd", "mhd-pcm", "mhd-2d", "mhd-3d"):
             constructor_kwargs["mhd_boundary"] = {
                 key: dataset[()] for key, dataset in data["mhd_boundary"].items()
             }
