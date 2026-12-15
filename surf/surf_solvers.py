@@ -4179,9 +4179,11 @@ def list_available_methods():
 SURF names:
   hydro      HLLC + PLM + RK2       mhd      HLL + PLM + RK2
   hydro-pcm  HLLC + PCM + Euler     mhd-pcm  HLL + PCM + Euler
-  hydro-2d   HLLC + PLM + RK2, with the longitudes solved together
+  hydro-2d   HLLC + PLM + RK2, with the longitudes solved together (in SURF3d with
+             lon_out, the latitudes of the meridional plane)
   hydro-3d   HLLC + PLM + RK2, with the longitudes and latitudes solved together
   mhd-2d     HLL + PLM + RK2 and constrained transport, with the longitudes solved together
+             (in SURF3d with lon_out, the latitudes of the meridional plane)
   mhd-3d     HLL + PLM + RK2 and constrained transport, with the longitudes and latitudes
              solved together
   hydro and hydro-pcm also accept the -pui suffix.

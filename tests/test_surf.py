@@ -1132,6 +1132,47 @@ def test_surf3d_hydro_3d_uniform_wind_matches_hydro():
         )
 
 
+def test_surf3d_meridional_hydro_2d_without_latitude_structure_matches_hydro():
+    """The meridional plane is the radial solution at its longitude, with no structure
+    in latitude, and spreads a CME in latitude."""
+    map_lon = np.linspace(0, 2 * np.pi, 37)
+    v_map = (400.0 + 100 * np.sin(map_lon)) * np.ones((19, 1)) * (u.km / u.s)
+    cme = s.ConeCME(
+        t_launch=0.1 * u.day,
+        width=40 * u.deg,
+        v=1000 * (u.km / u.s),
+        thickness=5 * u.solRad,
+    )
+    settings = {"v_map": v_map, "lon_out": 10 * u.deg, "lon_start": np.nan * u.rad}
+    plane = _surf3d(solver="hydro-2d", **settings)
+    plane.solve([])
+    settings.pop("v_map")
+    radial = _model(
+        v_boundary=v_map[9],
+        solver="hydro",
+        frame="sidereal",
+        nlon=32,
+        r_min=21.5 * u.solRad,
+        r_max=100 * u.solRad,
+        simtime=1 * u.day,
+        dt_scale=8,
+        track_cmes=False,
+        **settings,
+    )
+    radial.solve([])
+    assert plane.SURFlat[0].nlon == 1
+    assert not _latitude_stack(plane, "vn_grid").any()
+    for row in plane.SURFlat:
+        np.testing.assert_allclose(row.v_grid.value, radial.v_grid.value, rtol=1e-2)
+        np.testing.assert_allclose(row.rho_grid.value, radial.rho_grid.value, rtol=3e-2)
+
+    plane.solve([cme])
+    vn = _latitude_stack(plane, "vn_grid")
+    assert vn[-1].max() > 20 and vn[0].min() < -20
+    with pytest.raises(ValueError, match="lon_out"):
+        _surf3d(solver="hydro-2d")
+
+
 def test_surf3d_hydro_3d_spreads_a_cme_in_latitude(tmp_path):
     """A CME pushes plasma into latitudes that it does not reach at the boundary."""
     cme = s.ConeCME(

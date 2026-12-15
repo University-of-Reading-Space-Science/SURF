@@ -972,7 +972,8 @@ class SURF:
                                  longitudes are solved together, with a tangential velocity
                                  stored in vt_grid. Needs frame='sidereal' and latitude=0.
                                  With lon_start and lon_stop, the two sides of the range of
-                                 longitudes are open boundaries.
+                                 longitudes are open boundaries. In SURF3d, with lon_out, it
+                                 solves the meridional plane of radius and latitude instead.
                      'hydro-3d': Compressible HLLC+PLM solver in radius, longitude and
                                  latitude, run through SURF3d. Adds a northward velocity,
                                  stored in vn_grid. Needs frame='sidereal'.
@@ -985,7 +986,8 @@ class SURF:
                                Parker spiral. CMEs can carry a Gold-Hoyle flux rope (see
                                ConeCME).
                                Adds vn_grid to the outputs of 'hydro-2d' and 'mhd', and has
-                               the same requirements as 'hydro-2d'.
+                               the same requirements as 'hydro-2d'. In SURF3d, with lon_out,
+                               it solves the meridional plane of radius and latitude instead.
                      'mhd-3d': Ideal MHD as 'mhd-2d', in radius, longitude and latitude, run
                                through SURF3d with the needs of 'hydro-3d'.
             spinup: If True (default), run a spin-up period before t = 0 so the solar wind fills
@@ -1103,10 +1105,12 @@ class SURF:
         )
 
         if (self.frame == "sidereal") & (self.nlon == 1):
-            print(
-                "Warning: SURF configured for a 1-D run in the sidereal frame. "
+            # A warning, rather than a print, is shown once for the many latitudes of SURF3d
+            warnings.warn(
+                "SURF configured for a 1-D run in the sidereal frame. "
                 "This simulation will not work correctly with functions like "
-                "surf_analysis.get_observer_time_series()"
+                "surf_analysis.get_observer_time_series()",
+                stacklevel=2,
             )
 
         # Set up the latitude
@@ -3411,13 +3415,17 @@ class SURF3d:
                     solvers solve the latitudes together, so that plasma can flow between
                     them. Their range of latitudes must stop short of the poles, and has open
                     boundaries at its two sides. They need frame='sidereal', and run on all
-                    the cores that Numba may use (see numba.set_num_threads).
-            track_cmes: Boolean, whether to track CMEs in the simulation. The 'hydro-3d' and
-                        'mhd-3d' solvers add CMEs at the inner boundary but cannot yet track
+                    the cores that Numba may use (see numba.set_num_threads). The 'hydro-2d'
+                    and 'mhd-2d' solvers, which need lon_out, solve the meridional plane of
+                    radius and latitude at that longitude in the same way. There, as for
+                    the radial solvers, nothing varies with longitude except at the inner
+                    boundary, where the solar wind and the field rotate past the plane.
+            track_cmes: Boolean, whether to track CMEs in the simulation. The solvers that
+                        join the latitudes add CMEs at the inner boundary but cannot yet track
                         them, so they set this to False.
             mhd_boundary: MHD boundary configuration shared by all radial latitude slices.
-                          For 'mhd-3d', br may also be a map with the shape of v_map, which
-                          is interpolated to each latitude as v_map is.
+                          For 'mhd-3d' and 'mhd-2d', br may also be a map with the shape of
+                          v_map, which is interpolated to each latitude as v_map is.
             mhd_gravity: Include solar gravity in each MHD slice.
             frame: String, either 'synodic' or 'sidereal', specifying the rotating frame of
                    reference. Defaults to 'synodic'.
@@ -3437,7 +3445,14 @@ class SURF3d:
         self.lat_edges = np.arcsin(np.clip(sinlat_edges.value, -1, 1)) * u.rad
         self.solver = solver
         self.track_cmes = track_cmes
-        if solver in ("hydro-3d", "mhd-3d"):
+        # The meridional plane of the 2D solvers is solved as a volume one longitude wide
+        volume_solver = {"hydro-2d": "hydro-3d", "mhd-2d": "mhd-3d"}.get(solver, solver)
+        if volume_solver != solver and not np.isfinite(lon_out):
+            raise ValueError(
+                f"In SURF3d, the '{solver}' solver solves the meridional plane at lon_out, "
+                "which must be given"
+            )
+        if volume_solver in ("hydro-3d", "mhd-3d"):
             if np.abs(self.lat_edges).max() >= (np.pi / 2) * u.rad:
                 raise ValueError(
                     f"The '{solver}' solver cannot reach the poles. Reduce the range from "
@@ -3472,9 +3487,9 @@ class SURF3d:
         boundaries = [mhd_boundary] * self.nlat
         br_map = None if mhd_boundary is None else mhd_boundary.get("br")
         if br_map is not None and np.ndim(br_map) == 2:
-            if solver != "mhd-3d":
+            if volume_solver != "mhd-3d":
                 raise ValueError(
-                    "A map of br in mhd_boundary needs the 'mhd-3d' solver"
+                    "A map of br in mhd_boundary needs the 'mhd-3d' or 'mhd-2d' solver"
                 )
             br_map = u.Quantity(br_map, u.T).to_value(u.T)
             if br_map.shape != v_map.shape:
@@ -3514,7 +3529,7 @@ class SURF3d:
                     dr=dr,
                     v_max=v_max,
                     gamma=gamma,
-                    solver=solver,
+                    solver=volume_solver,
                     track_cmes=self.track_cmes,
                     mhd_boundary=boundaries[i],
                     mhd_gravity=mhd_gravity,
@@ -3530,7 +3545,7 @@ class SURF3d:
         Returns:
             None
         """
-        if self.solver in ("hydro-3d", "mhd-3d"):
+        if self.SURFlat[0].solver_3d:
             self._solve_volume(cme_list)
             return
         for model in self.SURFlat:
@@ -3582,7 +3597,7 @@ class SURF3d:
             lat_edges=self.lat_edges.to_value(u.rad),
             gamma=first.gamma,
             riemann=_compressible_method_from_solver(self.solver),
-            lon=first.lon.to_value(u.rad),
+            lon=np.atleast_1d(first.lon.to_value(u.rad)),
             dlon=first.dlon.to_value(u.rad),
             mhd_options=mhd_options,
             extra_output=extra_output,

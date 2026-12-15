@@ -1248,3 +1248,65 @@ def test_surf3d_mhd_3d_rejects_boundaries_it_does_not_support():
         make_volume_model(
             solver="hydro-3d", mhd_boundary={"br": np.ones((19, 37)) * u.nT}
         )
+    # The meridional plane of the 2D solvers needs its longitude
+    with pytest.raises(ValueError, match="lon_out"):
+        make_volume_model(solver="mhd-2d")
+
+
+def test_mhd_3d_one_longitude_wide_carries_out_the_sectors_that_rotate_past_it():
+    """The meridional plane follows the Br of its longitude in the ring of the plane."""
+    r = np.arange(21.5, 120.1, 1.5) * R_SUN
+    ring = MHDSolver2D(r, 32, omega=OMEGA_SUN)
+    bc_times = np.linspace(0, 5 * 86400, 500)
+    carrington = ring.lon[None, :] - OMEGA_SUN * bc_times[:, None]
+    br = 3e-7 * np.tanh(3 * np.cos(carrington + 1.0))
+    v, rho, T = (np.full_like(br, value) for value in (4e5, 1e-18, 1e5))
+    t_out = np.linspace(0, 4.5 * 86400, 19)
+    flat = ring.solve(t_out, v, rho, T, bc_times, br_bc=br)
+    j = 5
+    wedge = MHDSolver3D(
+        r,
+        np.radians([-0.5, 0.5]),
+        1,
+        lon=ring.lon[[j]],
+        dphi=ring.dphi,
+        omega=OMEGA_SUN,
+    )
+    column = (slice(None), None, [j])
+    thin = wedge.solve(
+        t_out, v[column], rho[column], T[column], bc_times, br_bc=br[column]
+    )
+    # Sectors of both polarities pass out through the domain
+    assert np.ptp(np.sign(flat["br"][6:, 1:, j])) == 2
+    np.testing.assert_allclose(
+        thin["br"][0, 6:, :, 0], flat["br"][6:, :, j], rtol=0, atol=3e-2 * 3e-7
+    )
+    assert np.abs(wedge.divergence()[:, :, 1:] * r[1:] / 3e-7).max() < 1e-10
+
+
+def test_surf3d_meridional_mhd_2d_carries_a_flux_rope_in_a_cme():
+    cme = s.ConeCME(
+        t_launch=0.1 * u.day,
+        width=40 * u.deg,
+        v=1000 * (u.km / u.s),
+        thickness=5 * u.solRad,
+        flux_rope_field=200 * u.nT,
+        flux_rope_tilt=0 * u.deg,
+    )
+    plane = make_volume_model(
+        solver="mhd-2d",
+        lon_out=0 * u.deg,
+        lon_start=np.nan * u.rad,
+        lon_stop=np.nan * u.rad,
+    )
+    plane.solve([cme])
+    rows = plane.SURFlat
+    assert rows[0].nlon == 1 and rows[0].solver == "mhd-3d"
+    # The axis of the rope points east, out of the plane, and its poloidal field lies
+    # in the plane
+    equator = rows[len(rows) // 2]
+    assert equator.bt_grid.max() > 50 * u.nT
+    bn = np.stack([row.bn_grid.value for row in rows])
+    assert bn.max() > 2e-8 and bn.min() < -2e-8
+    vn = np.stack([row.vn_grid.value for row in rows])
+    assert vn[-1].max() > 20 and vn[0].min() < -20
