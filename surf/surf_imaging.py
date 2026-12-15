@@ -23,7 +23,7 @@ class SyntheticImager2D:
     Class to generate synthetic heliospheric images from SURF model output.
     """
 
-    def __init__(self, observer, elon_min=5.0, elon_max=30.0, elon_sign=1):
+    def __init__(self, observer, elon_min=5.0, elon_max=30.0, elon_sign=1, elon_res=0.1):
         """
         Parameters
         ----------
@@ -51,6 +51,16 @@ class SyntheticImager2D:
                 f"elon_max ({elon_max}) must be positive. "
                 f"Use elon_sign=-1 to select the retrograde field of view."
             )
+        if elon_res <= 0:
+            raise ValueError(
+                f"elon_res ({elon_res}) must be positive."
+            )
+        if elon_res >= ((elon_max - elon_min) / 2.0):
+            raise ValueError(
+                f"elon_res ({elon_res}) must be less than half of"
+                f" the elongation range ({elon_max - elon_min})"
+            )
+
         if elon_min >= elon_max:
             raise ValueError(
                 f"elon_min ({elon_min}) must be less than elon_max ({elon_max})."
@@ -74,7 +84,7 @@ class SyntheticImager2D:
         self.n_obs = len(self.observer_times)
 
         # Set up elongation arrays (time-independent)
-        self.e_min, self.e_max, self.e, self.de = self.elon_grid(elon_min, elon_max)
+        self.e_min, self.e_max, self.e, self.de = self.elon_grid(elon_min, elon_max, elon_res)
 
         # Set up LOS distance arrays (time-independent)
         self.z_min, self.z_max, self.z, self.dz = self.los_distance_grid()
@@ -184,7 +194,7 @@ class SyntheticImager2D:
         return omega
 
 
-    def elon_grid(self, elon_min=5.0, elon_max=30.0):
+    def elon_grid(self, elon_min=5.0, elon_max=30.0, elon_res=0.1):
         """
         Set up the elongation grid for the synthetic imager.
 
@@ -195,7 +205,7 @@ class SyntheticImager2D:
         # Define field of view using absolute elongation values
         elon_min = np.deg2rad(abs(elon_min)) * u.rad
         elon_max = np.deg2rad(abs(elon_max)) * u.rad
-        de = np.deg2rad(0.1) * u.rad
+        de = np.deg2rad(elon_res) * u.rad
         elon = np.arange(elon_min.value, elon_max.value + de.value, de.value) * de.unit
 
         return elon_min, elon_max, elon, de
@@ -757,7 +767,7 @@ class SyntheticImager3D:
     Class to generate synthetic heliospheric images from SURF model output.
     """
 
-    def __init__(self, observer, pa=90.0, elon_min=5.0, elon_max=30.0):
+    def __init__(self, observer, pa=90.0, elon_min=5.0, elon_max=30.0, elon_res=0.1):
         """
         Parameters
         ----------
@@ -780,6 +790,16 @@ class SyntheticImager3D:
             raise ValueError(
                 f"elon_max ({elon_max}) must be positive. "
             )
+        if elon_res <= 0:
+            raise ValueError(
+                f"elon_res ({elon_res}) must be positive."
+            )
+        if elon_res >= ((elon_max - elon_min) / 2.0):
+            raise ValueError(
+                f"elon_res ({elon_res}) must be less than half of"
+                f" the elongation range ({elon_max - elon_min})"
+            )
+
         if elon_min >= elon_max:
             raise ValueError(
                 f"elon_min ({elon_min}) must be less than elon_max ({elon_max})."
@@ -812,7 +832,7 @@ class SyntheticImager3D:
             self.n_obs = len(self.position.times)
 
         # Set up elongation arrays (time-independent)
-        self.e_min, self.e_max, self.e, self.de = self.elon_grid(elon_min, elon_max)
+        self.e_min, self.e_max, self.e, self.de = self.elon_grid(elon_min, elon_max, elon_res)
 
         # Set up LOS distance arrays (time-independent)
         # Note - if you want to look at TS theory, it helps to have Z(elon), so you can define Z
@@ -895,14 +915,14 @@ class SyntheticImager3D:
     #     return omega
 
 
-    def elon_grid(self, elon_min=5.0, elon_max=30.0):
+    def elon_grid(self, elon_min=5.0, elon_max=30.0, elon_res=0.1):
         """
         Set up the elongation grid for the synthetic imager.
         """
         # Define field of view using absolute elongation values
         elon_min = np.deg2rad(elon_min) * u.rad
         elon_max = np.deg2rad(elon_max) * u.rad
-        de = np.deg2rad(0.1) * u.rad
+        de = np.deg2rad(elon_res) * u.rad
         elon = np.arange(elon_min.value, elon_max.value + de.value, de.value) * de.unit
 
         return elon_min, elon_max, elon, de
@@ -1687,12 +1707,13 @@ def compute_target_hpr_coords(observer, target):
     elon = elon * u.deg
     return psi, elon
 
+
 class SyntheticImager3DOrig:
     """
         Class to generate synthetic heliospheric images from SURF model output.
         """
 
-    def __init__(self, observer, pa=90.0, elon_min=5.0, elon_max=30.0):
+    def __init__(self, observer, pa=90.0, elon_min=5.0, elon_max=30.0, elon_res=0.1):
         """
         Parameters
         ----------
@@ -1715,6 +1736,16 @@ class SyntheticImager3DOrig:
             raise ValueError(
                 f"elon_max ({elon_max}) must be positive. "
             )
+        if elon_res <= 0:
+            raise ValueError(
+                f"elon_res ({elon_res}) must be positive."
+            )
+        if elon_res >= ((elon_max - elon_min) / 2.0):
+            raise ValueError(
+                f"elon_res ({elon_res}) must be less than half of"
+                f" the elongation range ({elon_max - elon_min})"
+            )
+        
         if elon_min >= elon_max:
             raise ValueError(
                 f"elon_min ({elon_min}) must be less than elon_max ({elon_max})."
@@ -1738,7 +1769,7 @@ class SyntheticImager3DOrig:
         self.position.lat = self.position.lat.to(u.rad)
 
         # Set up elongation arrays (time-independent)
-        self.e_min, self.e_max, self.e, self.de = self.elon_grid(elon_min, elon_max)
+        self.e_min, self.e_max, self.e, self.de = self.elon_grid(elon_min, elon_max, elon_res)
 
         # Set up LOS distance arrays (time-independent)
         # Note - if you want to look at TS theory, it helps to have Z(elon), so you can define Z
@@ -1808,7 +1839,7 @@ class SyntheticImager3DOrig:
         # Compute the geometric factor for each LOS element
         self.g, self.gr, self.gt, self.gp = self.compute_ts_intensity_factors()
 
-    def elon_grid(self, elon_min=5.0, elon_max=30.0):
+    def elon_grid(self, elon_min=5.0, elon_max=30.0, elon_res=0.1):
         """
         Set up the elongation grid for the synthetic imager.
         """
@@ -1816,7 +1847,7 @@ class SyntheticImager3DOrig:
         # Define field of view using absolute elongation values
         elon_min = np.deg2rad(elon_min) * u.rad
         elon_max = np.deg2rad(elon_max) * u.rad
-        de = np.deg2rad(0.1) * u.rad
+        de = np.deg2rad(elon_res) * u.rad
         elon = np.arange(elon_min.value, elon_max.value + de.value, de.value) * de.unit
 
         return elon_min, elon_max, elon, de
@@ -1839,10 +1870,11 @@ class SyntheticImager3DOrig:
             omega: astropy.units.Quantity with units of radians, giving the angular halfwidth of
                    the Sun from the observer's position.
         """
-
         # Sun center to observer vector:
         omega = np.arcsin(const.R_sun / self.position.r[time_step])
+
         return omega
+
 
     def van_de_hulst_coeffs(self):
         """
@@ -1871,7 +1903,7 @@ class SyntheticImager3DOrig:
 
         return a, b, c, d
 
-    def compute_ts_intensity_factors(self):
+    def compute_ts_intensity_factors(self):cd
         """
         Compute Thomson Scattering intensity factors for this FoV. Following equations in Xiong et
         al. 2013.
@@ -1896,6 +1928,7 @@ class SyntheticImager3DOrig:
         gr = g - gt  # EQ 1B in Xiong et al. 2013
 
         return g, gr, gt, gp
+
 
     def compute_los_intensity_profile(self, density, elon):
         """
@@ -2295,6 +2328,7 @@ class SyntheticImager3DOrig:
         fov_mask[id_bad_r | id_bad_lon | id_bad_lat] = True
 
         return fov_mask
+
 
     def _check_latitude_compatibility(self, model):
         """

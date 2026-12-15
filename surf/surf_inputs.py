@@ -1651,7 +1651,9 @@ def get_DONKI_coneCMEs(startdate, enddate, mostAccOnly='true', catalog='ALL', fe
 
     startdate_str = startdate.strftime('%Y-%m-%d')
     stopdate_str = enddate.strftime('%Y-%m-%d')
-    url_head = "https://kauai.ccmc.gsfc.nasa.gov/DONKI/WS/get/CMEAnalysis?startDate="
+    # DONKI moved on 2026-09-30 (https://ccmc.gsfc.nasa.gov/news/major-updates/): the public API is
+    # now at ccmc.gsfc.nasa.gov/DONKI-API/get/ and the old kauai.ccmc.gsfc.nasa.gov host times out
+    url_head = "https://ccmc.gsfc.nasa.gov/DONKI-API/get/CMEAnalysis?startDate="
     url_1 = url_head + startdate_str + '&endDate=' + stopdate_str
     url_2 = '&mostAccurateOnly=' + mostAccOnly + '&feature=' + feature
     url_3 = '&catalog=' + catalog
@@ -1659,7 +1661,7 @@ def get_DONKI_coneCMEs(startdate, enddate, mostAccOnly='true', catalog='ALL', fe
 
     print(f"Attempting query: {url}")
     # read the json file
-    with urlopen(url) as response:
+    with urlopen(url, timeout=120) as response:
         if response.status == 200:
             data = json.loads(response.read().decode("utf-8"))
 

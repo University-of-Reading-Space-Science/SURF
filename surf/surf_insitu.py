@@ -1014,11 +1014,13 @@ def get_DONKI_ICMEs(startdate, enddate, location='Earth', ICME_duration=1.5 * u.
     # construct the url
     startdate_str = startdate.strftime('%Y-%m-%d')
     stopdate_str = enddate.strftime('%Y-%m-%d')
-    url_head = "https://kauai.ccmc.gsfc.nasa.gov/DONKI/WS/get/IPS?startDate="
+    # DONKI moved on 2026-09-30 (https://ccmc.gsfc.nasa.gov/news/major-updates/): the public API is
+    # now at ccmc.gsfc.nasa.gov/DONKI-API/get/ and the old kauai.ccmc.gsfc.nasa.gov host times out
+    url_head = "https://ccmc.gsfc.nasa.gov/DONKI-API/get/IPS?startDate="
     url = url_head + startdate_str + '&endDate=' + stopdate_str
 
     # Read the JSON response.
-    response = urlopen(url)
+    response = urlopen(url, timeout=120)
 
     if response.status == 200:
         data = json.loads(response.read().decode("utf-8"))
