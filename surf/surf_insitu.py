@@ -21,7 +21,6 @@ import astropy.units as u
 import h5py
 import joblib
 import numpy as np
-import onnxruntime as ort
 import pandas as pd
 import tqdm
 from astropy.time import Time
@@ -1754,18 +1753,43 @@ def _load_scaler_no_sklearn(filepath):
     return scaler
 
 
-def correct_inner_vlon_cnn_onnx(v_inner_array, data_dir=None):
+def _conv1d_same(x, weight, bias):
+    """
+    1D convolution with stride 1 and zero 'same' padding, as torch.nn.Conv1d.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Input of shape (N, C_in, L).
+    weight : np.ndarray
+        Kernel of shape (C_out, C_in, K), with K odd.
+    bias : np.ndarray
+        Bias of shape (C_out,).
+
+    Returns
+    -------
+    np.ndarray
+        Output of shape (N, C_out, L).
+    """
+    pad = weight.shape[-1] // 2
+    xp = np.pad(x, ((0, 0), (0, 0), (pad, pad)))
+    windows = np.lib.stride_tricks.sliding_window_view(xp, weight.shape[-1], axis=2)
+    return np.einsum("nclk,ock->nol", windows, weight) + bias[None, :, None]
+
+
+def correct_inner_vlon_cnn(v_inner_array, data_dir=None):
     """
     Corrects solar wind speed as a function of longitude using a 1D CNN model
     trained to account for stream interactions during backmapping from 1 AU
-    to 0.1 AU. Uses ONNX, rather than pytorch.
+    to 0.1 AU. The network (Conv1d-ReLU-Conv1d-ReLU-Conv1d) is evaluated
+    directly in numpy from the weights stored in CNN_model.npz.
 
     Parameters
     ----------
     v_inner_array : np.ndarray
         Array of shape (128, N) [speed vs. longitude & samples]
     data_dir : str, optional
-        Directory containing saved scalers and ONNX model. If None, uses
+        Directory containing saved scalers and CNN weights. If None, uses
         the default data directory in the SURF package.
 
     Returns
@@ -1784,26 +1808,26 @@ def correct_inner_vlon_cnn_onnx(v_inner_array, data_dir=None):
     # Transpose input to shape (N, 128) so each row is a sample
     vcarr_scaled = x_scaler.transform(v_inner_array.T)  # (N, 128)
 
-    # Reshape to ONNX expected input: (batch_size, channels=1, length=128)
-    X_input = vcarr_scaled[:, np.newaxis, :].astype(np.float32)  # (N, 1, 128)
+    # Network input: (batch_size, channels=1, length=128)
+    h = vcarr_scaled[:, np.newaxis, :].astype(np.float64)  # (N, 1, 128)
 
-    # Load ONNX model
-    onnx_path = os.path.join(data_dir, "CNN_model.onnx")
-    ort_session = ort.InferenceSession(onnx_path)
+    # Forward pass
+    with np.load(os.path.join(data_dir, "CNN_model.npz")) as w:
+        h = np.maximum(_conv1d_same(h, w["0_weight"], w["0_bias"]), 0.0)
+        h = np.maximum(_conv1d_same(h, w["2_weight"], w["2_bias"]), 0.0)
+        h = _conv1d_same(h, w["4_weight"], w["4_bias"])  # (N, 1, 128)
 
-    # Run inference
-    input_name = ort_session.get_inputs()[0].name
-    output = ort_session.run(None, {input_name: X_input})
-    Y_pred_scaled = output[0]  # (N, 1, 128)
-
-    # Postprocess: squeeze to (N, 128)
-    Y_pred_scaled = Y_pred_scaled.squeeze(1)
+    Y_pred_scaled = h[:, 0, :]  # (N, 128)
 
     # Inverse transform
     Y_pred = y_scaler.inverse_transform(Y_pred_scaled)  # (N, 128)
 
     # Transpose back to (128, N) to match input shape
     return Y_pred.T
+
+
+# Backwards-compatible alias for the previous ONNX-based name
+correct_inner_vlon_cnn_onnx = correct_inner_vlon_cnn
 
 
 def _resample_longitude_grid(values, nlon):
@@ -1953,7 +1977,7 @@ def omniSURF_forecast(
 
     Notes
     -----
-    The CNN correction (correct_inner_vlon_cnn_onnx) accounts for stream
+    The CNN correction (correct_inner_vlon_cnn) accounts for stream
     interaction effects that occur during the backmapping process from 1 AU
     to the inner boundary at ~21.5 solar radii.
 
@@ -2106,7 +2130,7 @@ def omniSURF_forecast(
     )
 
     # apply the CNN to the backmapped data
-    vcarr_rmin_back_cnn = correct_inner_vlon_cnn_onnx(vlon.reshape(-1, 1))
+    vcarr_rmin_back_cnn = correct_inner_vlon_cnn(vlon.reshape(-1, 1))
     vcarr_rmin_back_cnn = _resample_longitude_grid(vcarr_rmin_back_cnn, nlon)
     if blon is not None:
         blon = _resample_longitude_grid(blon, nlon)
@@ -2387,7 +2411,7 @@ def omniSURF_reconstruction(
     5. Applies CNN correction to account for stream interactions during backmapping
     6. Creates a SURF model with time-dependent boundary conditions
 
-    The CNN correction (correct_inner_vlon_cnn_onnx) accounts for stream
+    The CNN correction (correct_inner_vlon_cnn) accounts for stream
     interaction effects that occur during the backmapping process from the
     reference radius to the inner boundary.
 
@@ -2498,7 +2522,7 @@ def omniSURF_reconstruction(
                 bcarr_rmin[:, t] = np.nan
 
     # Apply CNN correction to backmapped data
-    vcarr_rmin_cnn = correct_inner_vlon_cnn_onnx(vcarr_rmin)
+    vcarr_rmin_cnn = correct_inner_vlon_cnn(vcarr_rmin)
 
     # For compressible solvers, apply post-processing (same as omniSURF_forecast)
     if _is_compressible_solver(solver):

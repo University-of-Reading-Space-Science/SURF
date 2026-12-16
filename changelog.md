@@ -1,5 +1,11 @@
 #SURF changelog.
 
+Unreleased
+
+Changes
+
+- Removed the `onnxruntime` dependency, which had no wheels for Intel Macs or macOS before 14. The in-situ CNN speed correction is now evaluated in numpy from weights in `CNN_model.npz`, giving the same results to within float32 rounding (< 0.001 km/s). The function is renamed `correct_inner_vlon_cnn`; `correct_inner_vlon_cnn_onnx` remains as an alias.
+
 V1.1.0
 
 Breaking changes
