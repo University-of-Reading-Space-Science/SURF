@@ -1755,7 +1755,13 @@ def _load_scaler_no_sklearn(filepath):
 
 def _conv1d_same(x, weight, bias):
     """
-    1D convolution with stride 1 and zero 'same' padding, as torch.nn.Conv1d.
+    1D convolution with stride 1 and periodic 'same' padding.
+
+    Longitude is periodic, so the input is wrapped around at its ends, as
+    torch.nn.Conv1d with padding_mode="circular". The CNN was trained with
+    zero padding, but its weights are shared across longitude, so only the
+    cells within 5 of 0/360 degrees see the padding; wrapping gives these
+    cells real neighbours rather than zeros, and leaves the rest unchanged.
 
     Parameters
     ----------
@@ -1772,7 +1778,7 @@ def _conv1d_same(x, weight, bias):
         Output of shape (N, C_out, L).
     """
     pad = weight.shape[-1] // 2
-    xp = np.pad(x, ((0, 0), (0, 0), (pad, pad)))
+    xp = np.pad(x, ((0, 0), (0, 0), (pad, pad)), mode="wrap")
     windows = np.lib.stride_tricks.sliding_window_view(xp, weight.shape[-1], axis=2)
     return np.einsum("nclk,ock->nol", windows, weight) + bias[None, :, None]
 
