@@ -6,6 +6,8 @@ Changes
 
 - Removed the `onnxruntime` dependency, which had no wheels for Intel Macs or macOS before 14. The in-situ CNN speed correction is now evaluated in numpy from weights in `CNN_model.npz`, giving the same results to within float32 rounding (< 0.001 km/s). The function is renamed `correct_inner_vlon_cnn`; `correct_inner_vlon_cnn_onnx` remains as an alias.
 - The in-situ CNN speed correction now wraps around in longitude, rather than padding with zeros at 0/360 degrees. This removes an artefact, which can exceed 100 km/s when a fast stream lies near the edge, in the 5 cells nearest 0/360 degrees; the other cells are unchanged.
+- The in-situ CNN speed correction no longer depends on Carrington longitude: its input and output scalings, fitted separately at each longitude in training, are now averaged over longitude. On backmapped OMNI profiles from 2018-2024 this changes the corrected speeds by 3.4 km/s RMS, with no mean bias.
+- Added `cnn_legacy` (default False) to `omniSURF_forecast`, `omniSURF_reconstruction` and their STEREO-A versions, and `legacy` to `correct_inner_vlon_cnn`, to apply the CNN correction as in v1.1.0, with longitude-dependent scaling and zero padding.
 
 V1.1.0
 

@@ -1753,13 +1753,13 @@ def _load_scaler_no_sklearn(filepath):
     return scaler
 
 
-def _conv1d_same(x, weight, bias):
+def _conv1d_same(x, weight, bias, periodic=True):
     """
-    1D convolution with stride 1 and periodic 'same' padding.
+    1D convolution with stride 1 and 'same' padding.
 
-    Longitude is periodic, so the input is wrapped around at its ends, as
-    torch.nn.Conv1d with padding_mode="circular". The CNN was trained with
-    zero padding, but its weights are shared across longitude, so only the
+    Longitude is periodic, so by default the input is wrapped around at its
+    ends, as torch.nn.Conv1d with padding_mode="circular". The CNN was trained
+    with zero padding, but its weights are shared across longitude, so only the
     cells within 5 of 0/360 degrees see the padding; wrapping gives these
     cells real neighbours rather than zeros, and leaves the rest unchanged.
 
@@ -1771,6 +1771,9 @@ def _conv1d_same(x, weight, bias):
         Kernel of shape (C_out, C_in, K), with K odd.
     bias : np.ndarray
         Bias of shape (C_out,).
+    periodic : bool, optional
+        If True (default), pad periodically; if False, pad with zeros, as the
+        CNN was trained.
 
     Returns
     -------
@@ -1778,17 +1781,24 @@ def _conv1d_same(x, weight, bias):
         Output of shape (N, C_out, L).
     """
     pad = weight.shape[-1] // 2
-    xp = np.pad(x, ((0, 0), (0, 0), (pad, pad)), mode="wrap")
+    xp = np.pad(x, ((0, 0), (0, 0), (pad, pad)), mode="wrap" if periodic else "constant")
     windows = np.lib.stride_tricks.sliding_window_view(xp, weight.shape[-1], axis=2)
     return np.einsum("nclk,ock->nol", windows, weight) + bias[None, :, None]
 
 
-def correct_inner_vlon_cnn(v_inner_array, data_dir=None):
+def correct_inner_vlon_cnn(v_inner_array, data_dir=None, legacy=False):
     """
     Corrects solar wind speed as a function of longitude using a 1D CNN model
     trained to account for stream interactions during backmapping from 1 AU
     to 0.1 AU. The network (Conv1d-ReLU-Conv1d-ReLU-Conv1d) is evaluated
     directly in numpy from the weights stored in CNN_model.npz.
+
+    By default the correction is independent of Carrington longitude: the
+    input and output scalings, which were fitted separately at each of the
+    128 longitudes in training, are averaged over longitude, and the
+    convolutions wrap around at 0/360 degrees. On 2214 days of backmapped
+    OMNI profiles (2018-2024) this differs from the longitude-dependent form
+    by 3.4 km/s RMS, with no mean bias.
 
     Parameters
     ----------
@@ -1797,6 +1807,10 @@ def correct_inner_vlon_cnn(v_inner_array, data_dir=None):
     data_dir : str, optional
         Directory containing saved scalers and CNN weights. If None, uses
         the default data directory in the SURF package.
+    legacy : bool, optional
+        If True, apply the CNN as in SURF v1.1.0 and earlier, with the
+        longitude-dependent scalings and zero padding at 0/360 degrees.
+        Default is False.
 
     Returns
     -------
@@ -1810,6 +1824,10 @@ def correct_inner_vlon_cnn(v_inner_array, data_dir=None):
     # Load scalers without requiring sklearn to be installed
     y_scaler = _load_scaler_no_sklearn(os.path.join(data_dir, "y_scaler_torch.save"))
     x_scaler = _load_scaler_no_sklearn(os.path.join(data_dir, "x_scaler_torch.save"))
+    if not legacy:
+        for scaler in (x_scaler, y_scaler):
+            scaler.mean_ = np.mean(scaler.mean_)
+            scaler.scale_ = np.mean(scaler.scale_)
 
     # Transpose input to shape (N, 128) so each row is a sample
     vcarr_scaled = x_scaler.transform(v_inner_array.T)  # (N, 128)
@@ -1819,9 +1837,9 @@ def correct_inner_vlon_cnn(v_inner_array, data_dir=None):
 
     # Forward pass
     with np.load(os.path.join(data_dir, "CNN_model.npz")) as w:
-        h = np.maximum(_conv1d_same(h, w["0_weight"], w["0_bias"]), 0.0)
-        h = np.maximum(_conv1d_same(h, w["2_weight"], w["2_bias"]), 0.0)
-        h = _conv1d_same(h, w["4_weight"], w["4_bias"])  # (N, 1, 128)
+        h = np.maximum(_conv1d_same(h, w["0_weight"], w["0_bias"], not legacy), 0.0)
+        h = np.maximum(_conv1d_same(h, w["2_weight"], w["2_bias"], not legacy), 0.0)
+        h = _conv1d_same(h, w["4_weight"], w["4_bias"], not legacy)  # (N, 1, 128)
 
     Y_pred_scaled = h[:, 0, :]  # (N, 128)
 
@@ -1897,6 +1915,7 @@ def omniSURF_forecast(
     lon_start=0 * u.rad,
     lon_stop=2 * np.pi * u.rad,
     cnn_smoothing_width=5,
+    cnn_legacy=False,
     track_cmes=False,
     gamma=1.5,
     include_b_boundary=True,
@@ -1965,6 +1984,10 @@ def omniSURF_forecast(
         Odd-width periodic running mean applied to CNN-corrected velocity and
         the radial magnetic field for compressible solvers. Use 1 to disable
         smoothing. Default is 3.
+    cnn_legacy : bool, optional
+        If True, apply the CNN correction as in SURF v1.1.0 and earlier, with
+        longitude-dependent scaling and zero padding at 0/360 degrees, to
+        reproduce earlier results. Default is False.
     gamma : float, optional
         Effective adiabatic index used for Parker mapping and by SURF. Default is 1.5.
     include_b_boundary : bool, optional
@@ -2136,7 +2159,7 @@ def omniSURF_forecast(
     )
 
     # apply the CNN to the backmapped data
-    vcarr_rmin_back_cnn = correct_inner_vlon_cnn(vlon.reshape(-1, 1))
+    vcarr_rmin_back_cnn = correct_inner_vlon_cnn(vlon.reshape(-1, 1), legacy=cnn_legacy)
     vcarr_rmin_back_cnn = _resample_longitude_grid(vcarr_rmin_back_cnn, nlon)
     if blon is not None:
         blon = _resample_longitude_grid(blon, nlon)
@@ -2237,6 +2260,7 @@ def staSURF_forecast(
     lon_start=0 * u.rad,
     lon_stop=2 * np.pi * u.rad,
     cnn_smoothing_width=5,
+    cnn_legacy=False,
     track_cmes=False,
     gamma=1.5,
     include_b_boundary=True,
@@ -2297,6 +2321,7 @@ def staSURF_forecast(
         lon_start=lon_start,
         lon_stop=lon_stop,
         cnn_smoothing_width=cnn_smoothing_width,
+        cnn_legacy=cnn_legacy,
         track_cmes=track_cmes,
         gamma=gamma,
         include_b_boundary=include_b_boundary,
@@ -2325,6 +2350,7 @@ def omniSURF_reconstruction(
     lon_start=0 * u.rad,
     lon_stop=2 * np.pi * u.rad,
     cnn_smoothing_width=5,
+    cnn_legacy=False,
     track_cmes=False,
     gamma=1.5,
     include_b_boundary=True,
@@ -2395,6 +2421,10 @@ def omniSURF_reconstruction(
     cnn_smoothing_width : int, optional
         Odd-width periodic running mean applied to CNN-corrected velocity for
         compressible solvers. Use 1 to disable smoothing. Default is 5.
+    cnn_legacy : bool, optional
+        If True, apply the CNN correction as in SURF v1.1.0 and earlier, with
+        longitude-dependent scaling and zero padding at 0/360 degrees, to
+        reproduce earlier results. Default is False.
     gamma : float, optional
         Effective adiabatic index used for Parker mapping and by SURF. Default is 1.5.
     include_b_boundary : bool, optional
@@ -2528,7 +2558,7 @@ def omniSURF_reconstruction(
                 bcarr_rmin[:, t] = np.nan
 
     # Apply CNN correction to backmapped data
-    vcarr_rmin_cnn = correct_inner_vlon_cnn(vcarr_rmin)
+    vcarr_rmin_cnn = correct_inner_vlon_cnn(vcarr_rmin, legacy=cnn_legacy)
 
     # For compressible solvers, apply post-processing (same as omniSURF_forecast)
     if _is_compressible_solver(solver):
@@ -2693,6 +2723,7 @@ def staSURF_reconstruction(
     lon_start=0 * u.rad,
     lon_stop=2 * np.pi * u.rad,
     cnn_smoothing_width=5,
+    cnn_legacy=False,
     track_cmes=False,
     gamma=1.5,
     include_b_boundary=True,
@@ -2740,6 +2771,10 @@ def staSURF_reconstruction(
         Edges of the 2-D longitude domain.
     cnn_smoothing_width : int, optional
         Periodic smoothing width applied after the CNN correction.
+    cnn_legacy : bool, optional
+        If True, apply the CNN correction as in SURF v1.1.0 and earlier, with
+        longitude-dependent scaling and zero padding at 0/360 degrees, to
+        reproduce earlier results. Default is False.
     track_cmes : bool, optional
         Enable CME tracer tracking. Default is False.
     gamma : float, optional
@@ -2794,6 +2829,7 @@ def staSURF_reconstruction(
         lon_start=lon_start,
         lon_stop=lon_stop,
         cnn_smoothing_width=cnn_smoothing_width,
+        cnn_legacy=cnn_legacy,
         track_cmes=track_cmes,
         gamma=gamma,
         include_b_boundary=include_b_boundary,
