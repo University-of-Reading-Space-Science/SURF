@@ -8,7 +8,7 @@ This repository provides an implementation of the SURF modelling framework.
 This includes the HUXt model (Heliospheric Upwind Extrapolation with time dependence) in Python, as described by [Owens et al. (2020)](https://doi.org/10.1007/s11207-020-01605-3). This is a simple 1D reduced hydrodynamic model, which essentially solves Burgers equation using the upwind numerical scheme. For more details on the models background, refer to [Owens et al. (2020)](https://doi.org/10.1007/s11207-020-01605-3).
 
 ## Installation
- `SURF` is requires python >=3.14 and has a range of dependencies, which are listed in the 
+ `SURF` is requires python >=3.12 and has a range of dependencies, which are listed in the 
  `environment.yml` file.
 
 This simplest way to work with SURF is to use `conda`, and we recommend using an up-to-date version of [miniforge](https://conda-forge.org/download/). 
