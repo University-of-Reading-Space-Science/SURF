@@ -352,6 +352,10 @@ class ConeCME:
         profile_type: Temporal profile shape ('square' or 'sinusoidal').
                      'square': step function from ambient to CME values
                      'sinusoidal': smooth sinusoidal pulse from ambient to CME values and back
+                     The sinusoidal pulse carries 2/pi of the excess mass and momentum of the
+                     square one, so it makes a weaker CME. In the compressible solvers, a square
+                     CME faster than about 2000 km/s leaves a near-vacuum behind it, in which
+                     the flow speeds are not meaningful; use 'sinusoidal' for such CMEs.
         coords: Dictionary containing the radial and longitudinal (for SURF2D) coordinates of the of
                 Cone CME for each model time step.
     """
@@ -398,6 +402,8 @@ class ConeCME:
             profile_type: Type of temporal profile for CME perturbation. Options:
                          'square' (default): Step function from ambient to CME values
                          'sinusoidal': Smooth sinusoidal pulse from ambient to CME values and back
+                         In the compressible solvers, use 'sinusoidal' for CMEs faster than
+                         about 2000 km/s; see the class docstring.
             label: Optional string label for the CME.
             flux_rope_field: Axial field at the axis of a Gold-Hoyle flux rope that fills the
                              CME, at the inner boundary. Zero (default) for no flux rope. Only
@@ -1520,6 +1526,18 @@ class SURF:
             warnings.warn(
                 f"The '{self.solver}' solver ignores the flux ropes of CMEs. Only the "
                 "'mhd-2d' and 'mhd-3d' solvers use them.",
+                stacklevel=3,
+            )
+
+        # A square pulse this fast is followed by a near-vacuum when the boundary drops back to
+        # the ambient wind, and the compressible solvers give meaningless speeds there
+        if self.compressible and any(
+            cme.profile_type == "square" and cme.v > 2000 * u.km / u.s for cme in cmes
+        ):
+            warnings.warn(
+                "A square-profile CME faster than 2000 km/s leaves a near-vacuum behind it in "
+                f"the '{self.solver}' solver, in which the flow speeds are not meaningful. Use "
+                "profile_type='sinusoidal' for such CMEs.",
                 stacklevel=3,
             )
 
