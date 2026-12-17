@@ -4993,7 +4993,7 @@ def solve_radial_compressible(
             r_grid=r_grid_m,
             gamma=gamma,
             method=method,
-            cfl=0.35 if method.startswith("mhd") else (0.7 if "plm" in method else 0.8),
+            cfl=0.5 if method.startswith("mhd") else (0.7 if "plm" in method else 0.8),
             pui=pui,
             verbose=verbose,
             **options,

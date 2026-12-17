@@ -1090,7 +1090,7 @@ class MHDSolver(CompressibleSolver):
         gamma : float
             Adiabatic index.
         cfl : float, optional
-            CFL number; defaults to 0.35.
+            CFL number; defaults to 0.5.
         reconstruction, time_integration : str
             Spatial reconstruction and time-integration methods.
         verbose : bool
@@ -1130,7 +1130,7 @@ class MHDSolver(CompressibleSolver):
                 "MHD supports pcm/plm reconstruction and euler/rk2 integration"
             )
         if cfl is None:
-            cfl = 0.35
+            cfl = 0.5
         if not np.isfinite(cfl) or not 0 < cfl <= 0.5:
             raise ValueError("MHD CFL must be in (0, 0.5]")
         if pui:
