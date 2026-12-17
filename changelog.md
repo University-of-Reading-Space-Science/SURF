@@ -1,5 +1,18 @@
 #SURF changelog.
 
+V1.1.1
+
+Additions
+
+- Added configurable elongation and line-of-sight grids to `SyntheticImager`, including the elongation and distance resolution and bounds.
+- Restored support for Python 3.12 and later, including a compatible minimum `onnxruntime` version for Intel macOS environments.
+- Expanded synthetic-imaging API documentation with parameter and return-value descriptions.
+
+Bug fixes
+
+- Corrected synthetic-imager Thomson-scattering geometry to calculate the solar angular halfwidth at each line-of-sight point.
+- Added validation for synthetic-imager grid settings and ensured observer ephemeris times must exactly match model output times.
+
 V1.1.0
 
 Breaking changes
