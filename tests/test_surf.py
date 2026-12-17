@@ -19,7 +19,6 @@ import datetime
 import importlib.metadata
 import os
 import pathlib
-import warnings
 
 import h5py
 import numpy as np
@@ -1283,32 +1282,6 @@ def test_hydro_3d_rejects_configurations_it_does_not_support():
 # ----------------------------------------------------------------------------
 # Tests for specific fixes
 # ----------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "solver, v, profile, warns",
-    [
-        ("hydro", 2500, "square", True),
-        ("hydro", 2500, "sinusoidal", False),
-        ("hydro", 1500, "square", False),
-        ("huxt", 2500, "square", False),
-    ],
-)
-def test_fast_square_cmes_warn_in_the_compressible_solvers(solver, v, profile, warns):
-    model = _model(solver=solver, lon_out=0 * u.deg)
-    cme = s.ConeCME(
-        t_launch=0.5 * u.day,
-        longitude=0 * u.deg,
-        latitude=0 * u.deg,
-        width=60 * u.deg,
-        v=v * (u.km / u.s),
-        thickness=5 * u.solRad,
-        profile_type=profile,
-    )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        model._prepare_cmes([cme])
-    assert any("near-vacuum" in str(w.message) for w in caught) == warns
 
 
 @pytest.mark.parametrize("frame", ["synodic", "sidereal"])

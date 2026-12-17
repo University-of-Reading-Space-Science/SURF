@@ -23,6 +23,8 @@ SMALL_RHO = _CONSTANTS["min_density"]
 SMALL_P = _CONSTANTS["min_pressure"]
 # Fractional change in pressure across a cell that marks it as within a shock
 SHOCK_JUMP = 1.0
+# Radial faces within this many cells of a radial shock use the HLL flux, not HLLC
+SHOCK_HLL_CELLS = 2
 NUMBA_CACHE = _CONSTANTS["numba_cache"]
 AU_M = 1.496e11
 PUI_REFERENCE_RADIUS_M = AU_M
@@ -493,7 +495,7 @@ def _prim_to_cons(rho, v, p, gamma):
 
 
 @njit(cache=NUMBA_CACHE)
-def _riemann_hllc(rho_l, mom_l, E_l, rho_r, mom_r, E_r, gamma):
+def _riemann_hllc(rho_l, mom_l, E_l, rho_r, mom_r, E_r, gamma, contact=True):
     """Return the HLLC interface flux for two conserved states.
 
     Parameters
@@ -504,6 +506,9 @@ def _riemann_hllc(rho_l, mom_l, E_l, rho_r, mom_r, E_r, gamma):
         Right conserved state.
     gamma : float
         Adiabatic index.
+    contact : bool, optional
+        Whether to resolve the contact wave (HLLC). If False the flux is HLL, which is used
+        near strong shocks, where HLLC oscillates.
 
     Returns
     -------
@@ -535,6 +540,19 @@ def _riemann_hllc(rho_l, mom_l, E_l, rho_r, mom_r, E_r, gamma):
         # Supersonic flow to the left
         return rho_r * v_r, rho_r * v_r * v_r + p_r, (E_r + p_r) * v_r
 
+    if not contact:
+        inv = 1.0 / (S_r - S_l)
+        return (
+            (S_r * rho_l * v_l - S_l * rho_r * v_r + S_l * S_r * (U_r0 - U_l0)) * inv,
+            (
+                S_r * (rho_l * v_l * v_l + p_l)
+                - S_l * (rho_r * v_r * v_r + p_r)
+                + S_l * S_r * (mom_r - mom_l)
+            )
+            * inv,
+            (S_r * (E_l + p_l) * v_l - S_l * (E_r + p_r) * v_r + S_l * S_r * (E_r - E_l))
+            * inv,
+        )
     # Contact wave speed
     denom = rho_l * (S_l - v_l) - rho_r * (S_r - v_r)
     if abs(denom) < 1e-14:
@@ -572,7 +590,7 @@ def _riemann_hllc(rho_l, mom_l, E_l, rho_r, mom_r, E_r, gamma):
 
 
 @njit(cache=NUMBA_CACHE)
-def _set_flux(fluxes, i, U_l, U_r, gamma):
+def _set_flux(fluxes, i, U_l, U_r, gamma, contact=True):
     """Store the HLLC flux between two rows of conserved states.
 
     Parameters
@@ -585,17 +603,100 @@ def _set_flux(fluxes, i, U_l, U_r, gamma):
         Left and right conserved states.
     gamma : float
         Adiabatic index.
+    contact : bool, optional
+        Whether to resolve the contact wave; see :func:`_riemann_hllc`.
 
     Returns
     -------
     None
     """
     fluxes[i, 0], fluxes[i, 1], fluxes[i, 2] = _riemann_hllc(
-        U_l[0], U_l[1], U_l[2], U_r[0], U_r[1], U_r[2], gamma
+        U_l[0], U_l[1], U_l[2], U_r[0], U_r[1], U_r[2], gamma, contact
     )
 
 
 # Reconstruction
+
+
+@njit(cache=NUMBA_CACHE)
+def _outer_face_value(q, k):
+    """Return quantity k of a column of cells, extrapolated to its outer face.
+
+    The slope is the minmod of the last two differences between cells, so the extrapolation
+    is second order where the column is smooth, but falls to the last cell's value where it
+    turns over or jumps.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states along the column, with shape (nr, n_quantities).
+    k : int
+        Index of the quantity.
+
+    Returns
+    -------
+    float
+        The value at the outer face.
+    """
+    nr = q.shape[0]
+    if nr < 3:
+        return q[nr - 1, k]
+    a = q[nr - 1, k] - q[nr - 2, k]
+    b = q[nr - 2, k] - q[nr - 3, k]
+    if a * b <= 0:
+        return q[nr - 1, k]
+    return q[nr - 1, k] + 0.5 * (a if abs(a) < abs(b) else b)
+
+
+@njit(cache=NUMBA_CACHE)
+def _radial_shock(q, i):
+    """Return whether cell i of a column of primitive states lies in a radial shock.
+
+    Parameters
+    ----------
+    q : ndarray
+        Primitive states along the column, with the radial velocity in column 1 and the
+        pressure in column 2.
+    i : int
+        Cell index. The first and last cells are never flagged.
+
+    Returns
+    -------
+    bool
+        True where the flow converges across the cell and the pressure changes by more
+        than SHOCK_JUMP times the lower of its neighbours' pressures.
+    """
+    if i <= 0 or i >= q.shape[0] - 1:
+        return False
+    p_lo = q[i - 1, 2]
+    p_hi = q[i + 1, 2]
+    return q[i + 1, 1] < q[i - 1, 1] and abs(p_hi - p_lo) > SHOCK_JUMP * min(p_lo, p_hi)
+
+
+@njit(cache=NUMBA_CACHE)
+def _near_radial_shock(shocks, i):
+    """Return whether radial face i lies within SHOCK_HLL_CELLS cells of a radial shock.
+
+    HLLC oscillates at strong shocks, and the oscillations can grow in the thin, hot
+    plasma behind a fast CME, so faces near a shock use the HLL flux.
+
+    Parameters
+    ----------
+    shocks : ndarray
+        Whether each cell of the column lies in a radial shock.
+    i : int
+        Face index; face i lies between cells i - 1 and i.
+
+    Returns
+    -------
+    bool
+    """
+    lo = max(i - 1 - SHOCK_HLL_CELLS, 0)
+    hi = min(i + SHOCK_HLL_CELLS, shocks.shape[0] - 1)
+    for c in range(lo, hi + 1):
+        if shocks[c]:
+            return True
+    return False
 
 
 @njit(cache=NUMBA_CACHE)
@@ -644,7 +745,7 @@ def _compute_fluxes_pcm(U, nr, gamma, fluxes):
 
 
 @njit(cache=NUMBA_CACHE)
-def _plm_face_flux(fluxes, i, q_l, dq_l, q_r, dq_r, gamma):
+def _plm_face_flux(fluxes, i, q_l, dq_l, q_r, dq_r, gamma, contact=True):
     """Store the HLLC flux between two reconstructed primitive states.
 
     The face states are ``q_l + 0.5 * dq_l`` and ``q_r - 0.5 * dq_r``, floored to the
@@ -660,6 +761,8 @@ def _plm_face_flux(fluxes, i, q_l, dq_l, q_r, dq_r, gamma):
         Cell primitives ``(rho, v, p)`` and their limited slopes either side of the face.
     gamma : float
         Adiabatic index.
+    contact : bool, optional
+        Whether to resolve the contact wave; see :func:`_riemann_hllc`.
 
     Returns
     -------
@@ -674,7 +777,7 @@ def _plm_face_flux(fluxes, i, q_l, dq_l, q_r, dq_r, gamma):
     U_l = _prim_to_cons(rho_l, v_l, p_l, gamma)
     U_r = _prim_to_cons(rho_r, v_r, p_r, gamma)
     fluxes[i, 0], fluxes[i, 1], fluxes[i, 2] = _riemann_hllc(
-        U_l[0], U_l[1], U_l[2], U_r[0], U_r[1], U_r[2], gamma
+        U_l[0], U_l[1], U_l[2], U_r[0], U_r[1], U_r[2], gamma, contact
     )
 
 
@@ -691,7 +794,8 @@ def _compute_fluxes_plm(U, nr, gamma, fluxes, q_all, q_valid):
     gamma : float
         Adiabatic index.
     fluxes : ndarray
-        Reconstructed HLLC flux at each cell interface, filled in place.
+        Reconstructed HLLC flux at each cell interface, filled in place. Faces near a
+        radial shock use the HLL flux instead.
     q_all, q_valid : ndarray
         Work arrays for the cell primitives and their validity.
 
@@ -710,13 +814,16 @@ def _compute_fluxes_plm(U, nr, gamma, fluxes, q_all, q_valid):
         q_all[j, 2] = p
         q_valid[j] = 0 if (rho <= 0 or p <= 0) else 1
 
+    shocks = np.zeros(nr, dtype=np.bool_)
+    _flag_radial_shocks(q_all, shocks)
     # Inner boundary
     _set_flux(fluxes, 0, U[0], U[0], gamma)
 
     # First interior face: one-sided slope in the boundary cell
     if nr >= 2:
+        contact = not _near_radial_shock(shocks, 1)
         if nr < 3 or q_valid[0] == 0 or q_valid[1] == 0 or q_valid[2] == 0:
-            _set_flux(fluxes, 1, U[0], U[1], gamma)
+            _set_flux(fluxes, 1, U[0], U[1], gamma, contact)
         else:
             q0 = (q_all[0, 0], q_all[0, 1], q_all[0, 2])
             q1 = (q_all[1, 0], q_all[1, 1], q_all[1, 2])
@@ -730,13 +837,14 @@ def _compute_fluxes_plm(U, nr, gamma, fluxes, q_all, q_valid):
                 _mc_limiter(q_all[1, 1] - q_all[0, 1], q_all[2, 1] - q_all[1, 1]),
                 _mc_limiter(q_all[1, 2] - q_all[0, 2], q_all[2, 2] - q_all[1, 2]),
             )
-            _plm_face_flux(fluxes, 1, q0, slope_0, q1, dq_1, gamma)
+            _plm_face_flux(fluxes, 1, q0, slope_0, q1, dq_1, gamma, contact)
 
     # Standard internal interfaces
     for i in range(2, nr):
         idx = i - 1  # left cell of interface
+        contact = not _near_radial_shock(shocks, i)
         if q_valid[idx - 1] == 0 or q_valid[idx] == 0 or q_valid[idx + 1] == 0:
-            _set_flux(fluxes, i, U[idx], U[idx + 1], gamma)
+            _set_flux(fluxes, i, U[idx], U[idx + 1], gamma, contact)
             continue
         dq_l = (
             _mc_limiter(
@@ -768,23 +876,11 @@ def _compute_fluxes_plm(U, nr, gamma, fluxes, q_all, q_valid):
             dq_r = (0.0, 0.0, 0.0)
         q_l = (q_all[idx, 0], q_all[idx, 1], q_all[idx, 2])
         q_r = (q_all[idx + 1, 0], q_all[idx + 1, 1], q_all[idx + 1, 2])
-        _plm_face_flux(fluxes, i, q_l, dq_l, q_r, dq_r, gamma)
+        _plm_face_flux(fluxes, i, q_l, dq_l, q_r, dq_r, gamma, contact)
 
-    # Outer boundary - 2nd order extrapolation
-    if nr >= 2:
-        rho_f = max(
-            q_all[nr - 1, 0] + 0.5 * (q_all[nr - 1, 0] - q_all[nr - 2, 0]), SMALL_RHO
-        )
-        v_f = q_all[nr - 1, 1] + 0.5 * (q_all[nr - 1, 1] - q_all[nr - 2, 1])
-        p_f = max(
-            q_all[nr - 1, 2] + 0.5 * (q_all[nr - 1, 2] - q_all[nr - 2, 2]), SMALL_P
-        )
-        U_f = _prim_to_cons(rho_f, v_f, p_f, gamma)
-        fluxes[nr, 0], fluxes[nr, 1], fluxes[nr, 2] = _riemann_hllc(
-            U_f[0], U_f[1], U_f[2], U_f[0], U_f[1], U_f[2], gamma
-        )
-    else:
-        _set_flux(fluxes, nr, U[nr - 1], U[nr - 1], gamma)
+    # Outer boundary: the last cell's state on both sides (zero gradient). Extrapolating
+    # from the last cells fails when a strong shock reaches the boundary.
+    _set_flux(fluxes, nr, U[nr - 1], U[nr - 1], gamma)
 
 
 # Time integration
@@ -1522,11 +1618,7 @@ def _flag_radial_shocks(q, shocks):
     shocks[0] = False
     shocks[nr - 1] = False
     for i in range(1, nr - 1):
-        p_lo = q[i - 1, 2]
-        p_hi = q[i + 1, 2]
-        shocks[i] = q[i + 1, 1] < q[i - 1, 1] and abs(p_hi - p_lo) > SHOCK_JUMP * min(
-            p_lo, p_hi
-        )
+        shocks[i] = _radial_shock(q, i)
 
 
 @njit(cache=NUMBA_CACHE)
@@ -1657,11 +1749,12 @@ def _primitives_2d(U, r, gamma, q):
 
 
 @njit(cache=NUMBA_CACHE)
-def _radial_fluxes_2d(q, nr, gamma, use_plm, slopes, fluxes):
+def _radial_fluxes_2d(q, nr, gamma, use_plm, shocks, slopes, fluxes):
     """Compute the fluxes through the radial faces of one longitude.
 
     The reconstruction is that of the 1D solver: limited slopes in the interior, a
-    one-sided slope in the boundary cell and linear extrapolation to the outer face.
+    one-sided slope in the boundary cell and the last cell's state at the outer face. As
+    there, faces near a radial shock use the HLL flux, as HLLC oscillates there.
 
     Parameters
     ----------
@@ -1673,6 +1766,8 @@ def _radial_fluxes_2d(q, nr, gamma, use_plm, slopes, fluxes):
         Adiabatic index.
     use_plm : bool
         Whether to use PLM reconstruction.
+    shocks : ndarray
+        Whether each cell lies in a radial shock, as from :func:`_flag_radial_shocks`.
     slopes : ndarray
         Work array, with shape (nr, 4).
     fluxes : ndarray
@@ -1717,20 +1812,24 @@ def _radial_fluxes_2d(q, nr, gamma, use_plm, slopes, fluxes):
         vr_r = q[i, 1] - 0.5 * slopes[i, 1]
         p_r = max(q[i, 2] - 0.5 * slopes[i, 2], SMALL_P)
         vt_r = q[i, 3] - 0.5 * slopes[i, 3]
+        contact = not _near_radial_shock(shocks, i)
         fluxes[i, 0], fluxes[i, 1], fluxes[i, 2], fluxes[i, 3] = _riemann_hllc_2d(
-            rho_l, vr_l, vt_l, p_l, rho_r, vr_r, vt_r, p_r, gamma, True
+            rho_l, vr_l, vt_l, p_l, rho_r, vr_r, vt_r, p_r, gamma, contact
         )
 
-    # Outer boundary - 2nd order extrapolation
+    # Outer boundary: the last cell's state on both sides (zero gradient)
     last = nr - 1
-    prev = max(nr - 2, 0)
-    weight = 0.5 if use_plm else 0.0
-    rho_f = max(q[last, 0] + weight * (q[last, 0] - q[prev, 0]), SMALL_RHO)
-    vr_f = q[last, 1] + weight * (q[last, 1] - q[prev, 1])
-    p_f = max(q[last, 2] + weight * (q[last, 2] - q[prev, 2]), SMALL_P)
-    vt_f = q[last, 3] + weight * (q[last, 3] - q[prev, 3])
     fluxes[nr, 0], fluxes[nr, 1], fluxes[nr, 2], fluxes[nr, 3] = _riemann_hllc_2d(
-        rho_f, vr_f, vt_f, p_f, rho_f, vr_f, vt_f, p_f, gamma, True
+        q[last, 0],
+        q[last, 1],
+        q[last, 3],
+        q[last, 2],
+        q[last, 0],
+        q[last, 1],
+        q[last, 3],
+        q[last, 2],
+        gamma,
+        True,
     )
 
 
@@ -1938,8 +2037,8 @@ def _step_euler_2d(
     for j_ in prange(nlon):
         j = np.int64(j_)
         slopes = np.empty((nr, 4))
-        _radial_fluxes_2d(q[j], nr, gamma, use_plm, slopes, flux_r[j])
         _flag_radial_shocks(q[j], shocks[j])
+        _radial_fluxes_2d(q[j], nr, gamma, use_plm, shocks[j], slopes, flux_r[j])
     for i in prange(1, nr):
         slopes = np.empty((nlon, 4))
         _azimuthal_fluxes_2d(
@@ -3185,11 +3284,12 @@ def _primitives_3d(U, r, cos_lat, gamma, q):
 
 
 @njit(cache=NUMBA_CACHE)
-def _radial_fluxes_3d(q, gamma, use_plm, slopes, fluxes):
+def _radial_fluxes_3d(q, gamma, use_plm, shocks, slopes, fluxes):
     """Compute the fluxes through the radial faces of one column of cells.
 
     The reconstruction is that of the 1D solver: limited slopes in the interior, a
-    one-sided slope in the boundary cell and linear extrapolation to the outer face.
+    one-sided slope in the boundary cell and the last cell's state at the outer face. As
+    there, faces near a radial shock use the HLL flux, as HLLC oscillates there.
 
     Parameters
     ----------
@@ -3199,6 +3299,8 @@ def _radial_fluxes_3d(q, gamma, use_plm, slopes, fluxes):
         Adiabatic index.
     use_plm : bool
         Whether to use PLM reconstruction.
+    shocks : ndarray
+        Whether each cell lies in a radial shock, as from :func:`_flag_radial_shocks`.
     slopes : ndarray
         Work array, with shape (nr, 5).
     fluxes : ndarray
@@ -3220,35 +3322,26 @@ def _radial_fluxes_3d(q, gamma, use_plm, slopes, fluxes):
             else:
                 slopes[i, m] = 0.0
 
-    weight = 0.5 if use_plm else 0.0
     for i in range(nr + 1):
         if i == 0:
             # Inner boundary
             lo, hi, w_lo, w_hi = 0, 0, 0.0, 0.0
         elif i == nr:
-            # Outer boundary - 2nd order extrapolation of the last two cells
-            lo, hi, w_lo, w_hi = nr - 1, nr - 1, -1.0, -1.0
+            # Outer boundary: the last cell's state on both sides (zero gradient)
+            lo, hi, w_lo, w_hi = nr - 1, nr - 1, 0.0, 0.0
         else:
             lo, hi, w_lo, w_hi = i - 1, i, 0.5, 0.5
-        if w_lo < 0:
-            prev = max(nr - 2, 0)
-            rho_l = max(q[lo, 0] + weight * (q[lo, 0] - q[prev, 0]), SMALL_RHO)
-            vr_l = q[lo, 1] + weight * (q[lo, 1] - q[prev, 1])
-            p_l = max(q[lo, 2] + weight * (q[lo, 2] - q[prev, 2]), SMALL_P)
-            vlon_l = q[lo, 3] + weight * (q[lo, 3] - q[prev, 3])
-            vlat_l = q[lo, 4] + weight * (q[lo, 4] - q[prev, 4])
-            rho_r, vr_r, p_r, vlon_r, vlat_r = rho_l, vr_l, p_l, vlon_l, vlat_l
-        else:
-            rho_l = max(q[lo, 0] + w_lo * slopes[lo, 0], SMALL_RHO)
-            vr_l = q[lo, 1] + w_lo * slopes[lo, 1]
-            p_l = max(q[lo, 2] + w_lo * slopes[lo, 2], SMALL_P)
-            vlon_l = q[lo, 3] + w_lo * slopes[lo, 3]
-            vlat_l = q[lo, 4] + w_lo * slopes[lo, 4]
-            rho_r = max(q[hi, 0] - w_hi * slopes[hi, 0], SMALL_RHO)
-            vr_r = q[hi, 1] - w_hi * slopes[hi, 1]
-            p_r = max(q[hi, 2] - w_hi * slopes[hi, 2], SMALL_P)
-            vlon_r = q[hi, 3] - w_hi * slopes[hi, 3]
-            vlat_r = q[hi, 4] - w_hi * slopes[hi, 4]
+        rho_l = max(q[lo, 0] + w_lo * slopes[lo, 0], SMALL_RHO)
+        vr_l = q[lo, 1] + w_lo * slopes[lo, 1]
+        p_l = max(q[lo, 2] + w_lo * slopes[lo, 2], SMALL_P)
+        vlon_l = q[lo, 3] + w_lo * slopes[lo, 3]
+        vlat_l = q[lo, 4] + w_lo * slopes[lo, 4]
+        rho_r = max(q[hi, 0] - w_hi * slopes[hi, 0], SMALL_RHO)
+        vr_r = q[hi, 1] - w_hi * slopes[hi, 1]
+        p_r = max(q[hi, 2] - w_hi * slopes[hi, 2], SMALL_P)
+        vlon_r = q[hi, 3] - w_hi * slopes[hi, 3]
+        vlat_r = q[hi, 4] - w_hi * slopes[hi, 4]
+        contact = not (0 < i < nr and _near_radial_shock(shocks, i))
         (
             fluxes[i, 0],
             fluxes[i, 1],
@@ -3267,7 +3360,7 @@ def _radial_fluxes_3d(q, gamma, use_plm, slopes, fluxes):
             vlat_r,
             p_r,
             gamma,
-            True,
+            contact,
         )
 
 
@@ -3490,8 +3583,8 @@ def _step_euler_3d(
     for j in prange(nlon):
         slopes = np.empty((nr, 5))
         for k in range(nlat):
-            _radial_fluxes_3d(q[j, k], gamma, use_plm, slopes, flux_r[j, k])
             _flag_radial_shocks(q[j, k], shocks[j, k])
+            _radial_fluxes_3d(q[j, k], gamma, use_plm, shocks[j, k], slopes, flux_r[j, k])
     for k in prange(nlat):
         slopes = np.empty((nlon, 5))
         for i in range(1, nr):

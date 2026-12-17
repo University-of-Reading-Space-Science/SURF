@@ -24,6 +24,7 @@ from surf.surf_solvers import (
     _catch_up_particles_huxt_batch,
     _eval_boundary,
     _mc_limiter,
+    _outer_face_value,
     _move_tracers_2d,
     _move_tracers_3d,
     _record_particles,
@@ -1482,7 +1483,9 @@ def _radial_fluxes_mhd_2d(q, br_f, gamma, use_plm, slopes, fluxes):
     """Compute the fluxes through the radial faces of one longitude.
 
     The reconstruction is that of the hydro solvers: limited slopes in the interior, a
-    one-sided slope in the boundary cell and linear extrapolation to the outer face.
+    one-sided slope in the boundary cell and, at the outer face, the last cell's density,
+    radial speed and pressure, and a limited extrapolation of the transverse velocity and
+    field.
 
     Parameters
     ----------
@@ -1516,8 +1519,6 @@ def _radial_fluxes_mhd_2d(q, br_f, gamma, use_plm, slopes, fluxes):
             else:
                 slopes[i, k] = 0.0
 
-    weight = 0.5 if use_plm else 0.0
-    prev = max(nr - 2, 0)
     for i in range(1, nr + 1):
         lo = i - 1
         if i < nr:
@@ -1536,14 +1537,17 @@ def _radial_fluxes_mhd_2d(q, br_f, gamma, use_plm, slopes, fluxes):
             bn_r = q[i, 5] - 0.5 * slopes[i, 5]
             bt_r = q[i, 7] - 0.5 * slopes[i, 7]
         else:
-            # Outer boundary - 2nd order extrapolation of the last two cells
-            rho_l = max(q[lo, 0] + weight * (q[lo, 0] - q[prev, 0]), SMALL_RHO)
-            vr_l = q[lo, 1] + weight * (q[lo, 1] - q[prev, 1])
-            p_l = max(q[lo, 2] + weight * (q[lo, 2] - q[prev, 2]), SMALL_P)
-            vt_l = q[lo, 3] + weight * (q[lo, 3] - q[prev, 3])
-            vn_l = q[lo, 4] + weight * (q[lo, 4] - q[prev, 4])
-            bn_l = q[lo, 5] + weight * (q[lo, 5] - q[prev, 5])
-            bt_l = q[lo, 7] + weight * (q[lo, 7] - q[prev, 7])
+            # Outer boundary. Extrapolating the density, radial speed and pressure fails
+            # when a strong shock reaches the boundary, so those of the last cell are used.
+            # The transverse velocity and field, which fall smoothly with radius in a
+            # steady wind, are extrapolated with a limited slope.
+            rho_l = max(q[lo, 0], SMALL_RHO)
+            vr_l = q[lo, 1]
+            p_l = max(q[lo, 2], SMALL_P)
+            vt_l = _outer_face_value(q, 3)
+            vn_l = _outer_face_value(q, 4)
+            bn_l = _outer_face_value(q, 5)
+            bt_l = _outer_face_value(q, 7)
             rho_r, vr_r, p_r, vt_r, vn_r = rho_l, vr_l, p_l, vt_l, vn_l
             bn_r, bt_r = bn_l, bt_l
         # Along r, the directions that follow are t and n
