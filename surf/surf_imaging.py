@@ -24,7 +24,17 @@ class SyntheticImager:
     Class to generate synthetic heliospheric images from SURF model output.
     """
 
-    def __init__(self, observer, pa=90.0, elon_min=5.0, elon_max=30.0):
+    def __init__(
+            self,
+            observer,
+            pa=90.0,
+            elon_min=5.0,
+            elon_max=30.0,
+            dz=0.35,
+            de=0.1,
+            z_min=0.01,
+            z_max=2.0,
+    ):
         """
         Parameters
         ----------
@@ -38,6 +48,17 @@ class SyntheticImager:
         elon_max : float, optional
             Maximum elongation of the field of view, in degrees. Default is 30.0.
             Must be greater than elon_min, and both values must have the same sign.
+        de : float, optional
+            Elongation step in degrees. Default is 0.1.
+        dz : float, optional
+            Line-of-sight distance step in solar radii. Default is 0.35. Must be positive and
+            smaller than the line-of-sight extent (z_max - z_min).
+        z_min : float, optional
+            Minimum line-of-sight distance from the observer, in solar radii. Default is 0.01.
+            Must be positive.
+        z_max : float, optional
+            Maximum line-of-sight distance from the observer, in AU. Default is 2.0.
+            Must be positive and greater than z_min.
         """
         if elon_min <= 0:
             raise ValueError(f"elon_min ({elon_min}) must be positive. ")
@@ -47,11 +68,36 @@ class SyntheticImager:
             raise ValueError(
                 f"elon_min ({elon_min}) must be less than elon_max ({elon_max})."
             )
+        if dz <= 0:
+            raise ValueError(f"dz ({dz}) must be positive.")
+        if de <= 0:
+            raise ValueError(f"de ({de}) must be positive.")
+        if z_min <= 0:
+            raise ValueError(f"z_min ({z_min}) must be positive.")
+        if z_max <= 0:
+            raise ValueError(f"z_max ({z_max}) must be positive.")
+        # z_min is in solar radii and z_max is in AU, so compare in common units.
+        z_max_rs = (z_max * u.AU).to_value(u.solRad)
+        if z_min >= z_max_rs:
+            raise ValueError(
+                f"z_min ({z_min} solar radii) must be less than z_max "
+                f"({z_max} AU = {z_max_rs:.2f} solar radii)."
+            )
+        if dz >= z_max_rs - z_min:
+            raise ValueError(
+                f"dz ({dz} solar radii) must be smaller than the line-of-sight extent "
+                f"z_max - z_min ({z_max_rs - z_min:.2f} solar radii)."
+            )
+        if elon_min < 4 and dz > 0.35:
+            raise ValueError(
+                "dz must be less than or equal to 0.35 solar radii when "
+                "elon_min is below 4 degrees."
+            )
 
         if (pa < 0) | (pa > 360):
             raise ValueError(f"pa ({pa}) must be in the range of 0 to 360. ")
 
-        self.sigma_e = 7.95 * 10 ** (-30) * u.m**2 / u.steradian
+        self.sigma_e = 7.95 * 10 ** (-30) * u.m ** 2 / u.steradian
         self.u_ld = 0.63  # Limb darkening coefficient. For 5500 angstroms.
 
         # Store the pa.
@@ -64,12 +110,16 @@ class SyntheticImager:
         self.position.lat = self.position.lat.to(u.rad)
 
         # Set up elongation arrays (time-independent)
-        self.e_min, self.e_max, self.e, self.de = self.elon_grid(elon_min, elon_max)
+        self.e_min, self.e_max, self.e, self.de = self.elon_grid(
+            elon_min, elon_max, de=de
+        )
 
         # Set up LOS distance arrays (time-independent)
         # Note - if you want to look at TS theory, it helps to have Z(elon), so you can define Z
         # to be on the TS and vary as distance away from the TS. Not necessary for this though.
-        self.z_min, self.z_max, self.z, self.dz = self.los_distance_grid()
+        self.z_min, self.z_max, self.z, self.dz = self.los_distance_grid(
+            dz=dz, z_min=z_min, z_max=z_max
+        )
 
         # Create mesh grid as these don't change with time
         self.e_grid, self.z_grid = np.meshgrid(self.e, self.z)
@@ -93,6 +143,11 @@ class SyntheticImager:
         Updates instance attributes: observer_time, observer_lon, observer_r,
         observer_x, observer_y, omega, e_grid, z_grid, r_grid, chi_grid,
         lon_grid, x_grid, y_grid, g, gr, gt, gp.
+
+        Parameters
+        ----------
+        time_step : int
+            Index of the observer ephemeris used to calculate the geometry.
         """
 
         observer_heeq = SkyCoord(
@@ -130,47 +185,77 @@ class SyntheticImager:
         cos_chi = (r_op**2 + r_p**2 - r_o**2) / (2.0 * r_p * r_op)
         self.chi_grid = np.arccos(np.clip(cos_chi, -1.0, 1.0))
 
-        # Compute the angular halfwidth of the Sun from the observer's position
-        self.omega = self.compute_omega(time_step)
+        # Compute the angular halfwidth of the sun from each LOS element
+        self.omega = np.arcsin(np.clip((const.R_sun / self.r_grid).decompose().value, 0, 1)) * u.rad
 
         # Compute the geometric factor for each LOS element
         self.g, self.gr, self.gt, self.gp = self.compute_ts_intensity_factors()
 
-    def elon_grid(self, elon_min=5.0, elon_max=30.0):
+    def elon_grid(self, elon_min=5.0, elon_max=30.0, de=0.1):
         """
         Set up the elongation grid for the synthetic imager.
+
+        Parameters
+        ----------
+        elon_min : float
+            Minimum elongation in degrees.
+        elon_max : float
+            Maximum elongation in degrees.
+        de : float
+            Elongation step in degrees.
+
+        Returns
+        -------
+        tuple
+            ``(elon_min, elon_max, elon, de)`` as angular astropy Quantities;
+            ``elon`` is the sampled elongation array.
         """
 
         # Define field of view using absolute elongation values
         elon_min = np.deg2rad(elon_min) * u.rad
         elon_max = np.deg2rad(elon_max) * u.rad
-        de = np.deg2rad(0.1) * u.rad
-        elon = np.arange(elon_min.value, elon_max.value + de.value, de.value) * de.unit
+        de = np.deg2rad(de) * u.rad
+
+        n_steps = int(np.round((elon_max.value - elon_min.value) / de.value))
+        elon = np.linspace(
+            elon_min.value,
+            elon_min.value + n_steps * de.value,
+            n_steps + 1,
+        ) * de.unit
 
         return elon_min, elon_max, elon, de
 
-    def los_distance_grid(self):
+    def los_distance_grid(self, dz=0.35, z_min=0.01, z_max=2.0):
         """
-        Set up the line of sight distance grid for the synthetic imager.
+        Set up the line-of-sight distance grid for the synthetic imager.
+
+        Parameters
+        ----------
+        dz : float
+            Line-of-sight distance step in solar radii. Default is 0.35.
+        z_min : float
+            Minimum line-of-sight distance from the observer, in solar radii. Default is 0.01.
+        z_max : float
+            Maximum line-of-sight distance from the observer, in AU. Default is 2.0.
+
+        Returns
+        -------
+        tuple
+            (z_min, z_max, z, dz) as astropy Quantities in metres, where z is the array of
+            line-of-sight distances.
         """
-        z_min = 0.01 * u.solRad.to(u.m) * u.m
-        z_max = 2.0 * u.AU.to(u.m) * u.m
-        dz = 0.35 * u.solRad.to(u.m) * u.m
-        z = np.arange(z_min.value, z_max.value + dz.value, dz.value) * dz.unit
+        z_min = z_min * u.solRad.to(u.m) * u.m
+        z_max = z_max * u.AU.to(u.m) * u.m
+        dz = dz * u.solRad.to(u.m) * u.m
+
+        n_steps = int(np.round((z_max.value - z_min.value) / dz.value))
+        z = np.linspace(
+            z_min.value,
+            z_min.value + n_steps * dz.value,
+            n_steps + 1,
+        ) * dz.unit
 
         return z_min, z_max, z, dz
-
-    def compute_omega(self, time_step):
-        """
-        Compute the angular halfwidth of the Sun from the observer's position.
-        Returns:
-            omega: astropy.units.Quantity with units of radians, giving the angular halfwidth of
-                   the Sun from the observer's position.
-        """
-
-        # Sun center to observer vector:
-        omega = np.arcsin(const.R_sun / self.position.r[time_step])
-        return omega
 
     def van_de_hulst_coeffs(self):
         """
@@ -204,7 +289,7 @@ class SyntheticImager:
         Compute Thomson Scattering intensity factors for this FoV. Following equations in Xiong et
         al. 2013.
         Returns:
-            tuple: Total, Radial and Tangential geometry factors (g, gr, gt)
+            tuple: Total, Radial, Tangential and Auxillary geometry factors (g, gr, gt, gp)
         """
 
         scatter_coeff = np.pi * self.sigma_e / 2
@@ -233,6 +318,20 @@ class SyntheticImager:
         Compute the total, radial, tangential and polarized intensity for a given density field.
         The density field here is defined along a single line of sight. So has the same
         dimensions as self.z.
+
+        Parameters
+        ----------
+        density : array-like
+            Electron number density sampled along the line of sight.
+        elon : `~astropy.units.Quantity`
+            Elongation of the line of sight. It must match an imager elongation
+            sample within half a grid step.
+
+        Returns
+        -------
+        tuple
+            ``(I, Ir, It, Ip, polarisation)`` arrays along the line of sight:
+            total, radial, tangential, polarized intensity, and polarization.
         """
         elon_val = elon.to(self.e.unit).value
         diffs = np.abs(self.e.value - elon_val)
@@ -254,9 +353,23 @@ class SyntheticImager:
     def compute_all_los_intensity_profile(self, model, time_step):
         """
         Compute the total, radial, tangential and polarized intensity profiles for each LoS.
+
+        Parameters
+        ----------
+        model : SURF3d
+            Solved three-dimensional SURF model.
+        time_step : int
+            Model output and observer ephemeris index.
+
+        Returns
+        -------
+        tuple
+            ``(I_fov, It_fov, Ir_fov, Ip_fov, pol_fov)`` arrays over
+            line-of-sight distance and elongation.
         """
-        # Check that the model is compatible with this FoV.
+        # Check that the model is compatible with this Observer and FoV.
         self._check_latitude_compatibility(model)
+        self._check_time_compatibility(model)
 
         # Update FOV geometry for the observer position at this time step
         self._compute_fov_geometry(time_step)
@@ -300,6 +413,21 @@ class SyntheticImager:
     def get_los_density(self, interpolator, elon, replace_nans=True):
         """
         Use the density interpolator to compute the density along a single line of sight.
+
+        Parameters
+        ----------
+        interpolator : scipy.interpolate.RegularGridInterpolator
+            Interpolator returned by :meth:`_density_interpolator`.
+        elon : `~astropy.units.Quantity`
+            Elongation of the requested line of sight.
+        replace_nans : bool, optional
+            Replace out-of-domain and non-finite values with zero. Default is
+            True.
+
+        Returns
+        -------
+        numpy.ndarray
+            Electron number density sampled along the line of sight.
         """
         id_elon = np.argmin(np.abs(self.e - elon))
         # Get interpolated density along this LOS.
@@ -324,6 +452,18 @@ class SyntheticImager:
         """
         Compute the total intensity as a function of elongation, e.g. the total intensity along
         each line of sight.
+
+        Parameters
+        ----------
+        model : SURF3d
+            Solved three-dimensional SURF model.
+        time_step : int
+            Model output and observer ephemeris index.
+
+        Returns
+        -------
+        numpy.ndarray
+            Line-of-sight-integrated intensity at each elongation.
         """
 
         I_fov, _, _, _, _ = self.compute_all_los_intensity_profile(model, time_step)
@@ -334,10 +474,22 @@ class SyntheticImager:
     def compute_jmap(self, model):
         """
         Compute the time-elongation intensity map for a given model instance.
+
+        Parameters
+        ----------
+        model : SURF3d
+            Solved three-dimensional SURF model.
+
+        Returns
+        -------
+        tuple
+            ``(jmap, djmap)`` time-elongation intensity map and its temporal
+            difference map, each indexed by elongation then time.
         """
 
-        # Check that the model is compatible with this FoV.
+        # Check that the model is compatible with this Observer and FoV.
         self._check_latitude_compatibility(model)
+        self._check_time_compatibility(model)
 
         time_out = model.SURFlat[0].time_out
         jmap = np.full((self.e.size, time_out.size), np.nan)
@@ -363,6 +515,18 @@ class SyntheticImager:
     def plot_jmap(self, model, jmap):
         """
         Render an image from the Jmap array. Optionally add on the CME profiles.
+
+        Parameters
+        ----------
+        model : SURF3d
+            Model providing output times.
+        jmap : numpy.ndarray
+            Time-elongation intensity map, indexed by elongation then time.
+
+        Returns
+        -------
+        tuple
+            ``(fig, ax)`` containing the Matplotlib figure and axes.
         """
 
         times = (model.SURFlat[0].time_init + model.SURFlat[0].time_out).datetime
@@ -389,6 +553,21 @@ class SyntheticImager:
         """
         Render an image from the Jmap array. Optionally add on the CME profiles extracted from
         the differenced image jmap.
+
+        Parameters
+        ----------
+        model : SURF3d
+            Model providing output times and, when requested, CME data.
+        jmap : numpy.ndarray
+            Differenced time-elongation intensity map, indexed by elongation
+            then time.
+        track_cmes : bool, optional
+            Overlay detected CME profiles when True. Default is False.
+
+        Returns
+        -------
+        tuple
+            ``(fig, ax)`` containing the Matplotlib figure and axes.
         """
 
         times = (model.SURFlat[0].time_init + model.SURFlat[0].time_out).datetime
@@ -422,9 +601,24 @@ class SyntheticImager:
         """
         Use image processing techniques to track the CME front in the differenced Jmap. This code is
         still experimental and may not work as expected.
+
+        Parameters
+        ----------
+        model : SURF3d
+            Solved three-dimensional SURF model containing ``ConeCME`` objects.
+        djmap : numpy.ndarray
+            Differenced time-elongation intensity map, indexed by elongation
+            then time.
+
+        Returns
+        -------
+        list of dict
+            Detected feature profiles for each CME. Each profile maps a feature
+            name to time and elongation samples.
         """
-        # Check that the model is compatible with this FoV.
+        # Check that the model is compatible with this Observer and FoV.
         self._check_latitude_compatibility(model)
+        self._check_time_compatibility(model)
 
         # Check a ConeCME object exists.
         if not model.SURFlat[0].cmes:
@@ -537,6 +731,19 @@ class SyntheticImager:
         ``(radius, longitude, latitude)`` field.  Coordinates passed to the
         returned interpolator must have that same order and use SI/radian
         units (metres, radians, radians).
+
+        Parameters
+        ----------
+        model : SURF3d
+            Solved three-dimensional SURF model.
+        time_step : int
+            Model output index used to extract the density field.
+
+        Returns
+        -------
+        scipy.interpolate.RegularGridInterpolator
+            Interpolator of electron number density in ``(radius, longitude,
+            latitude)`` coordinates.
         """
 
         if not isinstance(model, s.SURF3d):
@@ -583,6 +790,18 @@ class SyntheticImager:
     def _fov_mask(self, model):
         """
         Return a mask for the imager field of view, with points outside the model domain set True
+
+        Parameters
+        ----------
+        model : SURF3d
+            Model defining the valid radial, longitudinal, and latitudinal
+            domain.
+
+        Returns
+        -------
+        numpy.ndarray
+            Boolean array matching the field-of-view grid; True marks points
+            outside the model domain.
         """
         fov_mask = np.full_like(self.e_grid.value, False, dtype=bool)
         r = model.SURFlat[0].r.to(u.solRad).value.copy()
@@ -636,6 +855,12 @@ class SyntheticImager:
 
         For short runs (~ a week or so) for observers like STEREO, this will be fine, as latitude
         varies slowly with time. For other craft e.g. SolO and PSP, this might be insufficient.
+
+        Parameters
+        ----------
+        model : SURF3d
+            Model whose latitude domain is checked against the imager field of
+            view.
         """
 
         if not isinstance(model, s.SURF3d):
@@ -657,6 +882,25 @@ class SyntheticImager:
             # Update the latitude check flag
             self._latitude_compatible_check = True
 
+    def _check_time_compatibility(self, model):
+        """Ensure observer positions correspond to the model output times.
+
+        Parameters
+        ----------
+        model : SURF3d
+            Model whose output times are compared with the observer ephemeris.
+        """
+        model_times = model.SURFlat[0].time_init + model.SURFlat[0].time_out
+
+        if self.position.time.size != model_times.size or not np.all(
+                self.position.time == model_times
+        ):
+            raise ValueError(
+                "The observer ephemeris times must match the model output times "
+                "exactly. Build the Observer using "
+                "model.time_init + model.time_out."
+            )
+
     def plot_los_3d(self, time_step, ert):
         """Plot a line of sight in heliocentric spherical-polar coordinates.
 
@@ -669,6 +913,8 @@ class SyntheticImager:
         ----------
         time_step : int
             Observer ephemeris index.
+        ert : Observer
+            Earth ephemeris used to plot Earth's position at ``time_step``.
 
         Returns
         -------
@@ -733,12 +979,18 @@ def compute_target_hpr_coords(observer, target):
     Compute the position angle of a target relative to the observer. Both the observer and target
     must be instances of the Observer class that span the same time range.
 
-    Args:
-        observer: An instance of the Observer class
-        target: An instance of the Observer class
+    Parameters
+    ----------
+    observer : Observer
+        Observer ephemeris.
+    target : Observer
+        Target ephemeris sampled at the same times as ``observer``.
 
-    Returns:
-        psi: The position angle of the target relative to the observer.
+    Returns
+    -------
+    tuple
+        ``(psi, elon)`` position angle and elongation of the target relative
+        to the observer, in degrees.
     """
 
     # Get skycoord obj for the observer.

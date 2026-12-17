@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "surfs-up"
-version = "1.1.0"
+version = "1.1.1"
 description = "Space-weather Utilities for Research and Forecasting (SURF)"
 readme = "README.md"
 authors = [
@@ -12,7 +12,7 @@ authors = [
   {name = "Mathew Owens", email = "m.j.owens@reading.ac.uk" },
 ]
 license-files = ["LICENSE.md"]
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 dependencies = [
   "appdirs>=1.4.4",
   "astropy>=8.0.3",
@@ -27,7 +27,7 @@ dependencies = [
   "netcdf4>=1.7.5",
   "numba>=0.68.1",
   "numpy>=2.5.5",
-  "onnxruntime>=1.32.0",
+  "onnxruntime>=1.22",
   "pandas>=3.1.2",
   "pytest>=9.2.0",
   "requests>=2.34.2",
