@@ -1422,7 +1422,7 @@ def _hll_flux_2d(
     )
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, parallel=True)
 def _primitives_mhd_2d(U, br_f, bt_f, r, r_int, right, gamma, q):
     """Convert the conserved states and face fields of the plane to primitive variables.
 
@@ -1450,7 +1450,8 @@ def _primitives_mhd_2d(U, br_f, bt_f, r, r_int, right, gamma, q):
     None
     """
     nlon = U.shape[0]
-    for j in range(nlon):
+    for j_ in prange(nlon):
+        j = np.int64(j_)
         jp = right[j] if right[j] >= 0 else nlon + j
         for i in range(U.shape[1]):
             rho = max(U[j, i, 0], SMALL_RHO)
@@ -1695,7 +1696,7 @@ def _azimuthal_fluxes_mhd_2d(q, i, bt_f, gamma, use_plm, left, right, slopes, fl
             )
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, parallel=True)
 def _corner_fields_mhd_2d(q, flux_r, flux_lon, left, right, emf):
     """Compute the electric field along n at the corners of the cells.
 
@@ -1725,7 +1726,8 @@ def _corner_fields_mhd_2d(q, flux_r, flux_lon, left, right, emf):
     """
     nlon = q.shape[0]
     nr = q.shape[1]
-    for f in range(2 * nlon):
+    for f_ in prange(2 * nlon):
+        f = np.int64(f_)
         # Cells on the low and high sides of the face. At an open side both are the
         # cell beside it.
         if f < nlon:
@@ -1880,7 +1882,7 @@ def _boundary_field_mhd_2d(bc, br_f, rope, omega, r, r_int, dphi, dt, left, righ
             emf[j, 1] += shift
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, parallel=True)
 def _get_dt_mhd_2d(q, min_dx, inv_arc, gamma, cfl):
     """Return the CFL-limited time step for the plane.
 
@@ -1902,14 +1904,15 @@ def _get_dt_mhd_2d(q, min_dx, inv_arc, gamma, cfl):
         are updated together. The fast speed is taken as its largest over all
         directions, which saves finding it along each one.
     """
-    max_rate = 0.0
-    for j in range(q.shape[0]):
+    rates = np.zeros(q.shape[0])
+    for j in prange(q.shape[0]):
         for i in range(q.shape[1]):
             rho = q[j, i, 0]
             field = q[j, i, 5] ** 2 + q[j, i, 6] ** 2 + q[j, i, 7] ** 2
             c = np.sqrt((gamma * q[j, i, 2] + field / MU0) / rho)
             rate = (abs(q[j, i, 1]) + c) / min_dx + (abs(q[j, i, 3]) + c) * inv_arc[i]
-            max_rate = max(max_rate, rate)
+            rates[j] = max(rates[j], rate)
+    max_rate = rates.max()
 
     if max_rate == 0:
         return 1.0
@@ -2038,7 +2041,7 @@ def _set_boundary_mhd_2d(U, br_f, bt_f, bc, rope, omega, r, r_int, left, right, 
         U[j, 0, 5] = bn
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, parallel=True)
 def _step_euler_mhd_2d(
     U,
     br_f,
@@ -2061,8 +2064,6 @@ def _step_euler_mhd_2d(
     left,
     right,
     q,
-    slopes_r,
-    slopes_lon,
     flux_r,
     flux_lon,
     emf,
@@ -2096,7 +2097,7 @@ def _step_euler_mhd_2d(
         Index of the cell on each side of every longitude, or -1 at an open side.
     q : ndarray
         Primitive states of U, as from :func:`_primitives_mhd_2d`.
-    slopes_r, slopes_lon, flux_r, flux_lon : ndarray
+    flux_r, flux_lon : ndarray
         Work arrays.
     emf : ndarray
         Electric field along n at the corners. Its entries with radial index 1 are
@@ -2108,15 +2109,20 @@ def _step_euler_mhd_2d(
     """
     nlon = U.shape[0]
     nr = U.shape[1]
-    for j in range(nlon):
-        _radial_fluxes_mhd_2d(q[j], br_f[j], gamma, use_plm, slopes_r, flux_r[j])
-    for i in range(1, nr):
+    # The loops over longitude or radius run in parallel, each with its own slopes
+    for j_ in prange(nlon):
+        j = np.int64(j_)
+        slopes = np.empty((nr, 8))
+        _radial_fluxes_mhd_2d(q[j], br_f[j], gamma, use_plm, slopes, flux_r[j])
+    for i in prange(1, nr):
+        slopes = np.empty((nlon, 8))
         _azimuthal_fluxes_mhd_2d(
-            q, i, bt_f, gamma, use_plm, left, right, slopes_lon, flux_lon[i]
+            q, i, bt_f, gamma, use_plm, left, right, slopes, flux_lon[i]
         )
     _corner_fields_mhd_2d(q, flux_r, flux_lon, left, right, emf)
 
-    for j in range(nlon):
+    for j_ in prange(nlon):
+        j = np.int64(j_)
         # Face on the right of this longitude
         jp = right[j] if right[j] >= 0 else nlon + j
         for i in range(1, nr):
@@ -2184,13 +2190,15 @@ def _step_euler_mhd_2d(
 
     # Constrained transport: the field through a face changes by the electric field
     # along its edges, each of which is shared with the next face
-    for j in range(nlon):
+    for j_ in prange(nlon):
+        j = np.int64(j_)
         jp = right[j] if right[j] >= 0 else nlon + j
         for i in range(1, nr + 1):
             br_new[j, i] = br_f[j, i] - dt * (emf[jp, i] - emf[j, i]) / (
                 r_int[i] * dphi
             )
-    for f in range(2 * nlon):
+    for f_ in prange(2 * nlon):
+        f = np.int64(f_)
         if f >= nlon and right[f - nlon] >= 0:
             continue
         for i in range(1, nr):
@@ -2359,8 +2367,6 @@ def _run_mhd_2d(
     bt_1 = bt_f.copy()
     bt_2 = bt_f.copy()
     q = np.empty((nlon, nr, 8))
-    slopes_r = np.empty((nr, 8))
-    slopes_lon = np.empty((nlon, 8))
     flux_r = np.zeros((nlon, nr + 1, 7))
     flux_lon = np.zeros((nr, 2 * nlon, 7))
     emf = np.zeros((2 * nlon, nr + 1))
@@ -2465,8 +2471,6 @@ def _run_mhd_2d(
                 left,
                 right,
                 q,
-                slopes_r,
-                slopes_lon,
                 flux_r,
                 flux_lon,
                 emf,
@@ -2496,8 +2500,6 @@ def _run_mhd_2d(
                     left,
                     right,
                     q,
-                    slopes_r,
-                    slopes_lon,
                     flux_r,
                     flux_lon,
                     emf,

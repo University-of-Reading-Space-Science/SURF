@@ -1624,7 +1624,7 @@ def _riemann_hllc_2d(rho_l, vn_l, vt_l, p_l, rho_r, vn_r, vt_r, p_r, gamma, cont
     )
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, parallel=True)
 def _primitives_2d(U, r, gamma, q):
     """Convert the conserved states of the plane to primitive variables.
 
@@ -1643,7 +1643,8 @@ def _primitives_2d(U, r, gamma, q):
     -------
     None
     """
-    for j in range(U.shape[0]):
+    for j_ in prange(U.shape[0]):
+        j = np.int64(j_)
         for i in range(U.shape[1]):
             rho = max(U[j, i, 0], SMALL_RHO)
             vr = U[j, i, 1] / rho
@@ -1803,7 +1804,7 @@ def _azimuthal_fluxes_2d(q, i, gamma, use_plm, left, right, shocks, slopes, flux
             )
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, parallel=True)
 def _get_dt_2d(U, r, min_dx, inv_arc, gamma, cfl):
     """Return the CFL-limited time step for the plane.
 
@@ -1826,8 +1827,8 @@ def _get_dt_2d(U, r, min_dx, inv_arc, gamma, cfl):
         Stable time step. The radial and longitudinal signal rates are summed, as
         both directions are updated together.
     """
-    max_rate = 0.0
-    for j in range(U.shape[0]):
+    rates = np.zeros(U.shape[0])
+    for j in prange(U.shape[0]):
         for i in range(U.shape[1]):
             rho = max(U[j, i, 0], SMALL_RHO)
             vr = U[j, i, 1] / rho
@@ -1836,7 +1837,8 @@ def _get_dt_2d(U, r, min_dx, inv_arc, gamma, cfl):
             p = max(rho * eint * (gamma - 1.0), SMALL_P)
             c = np.sqrt(gamma * p / rho)
             rate = (abs(vr) + c) / min_dx + (abs(vt) + c) * inv_arc[i]
-            max_rate = max(max_rate, rate)
+            rates[j] = max(rates[j], rate)
+    max_rate = rates.max()
 
     if max_rate == 0:
         return 1.0
@@ -1882,7 +1884,7 @@ def _boundary_state_2d(t, bc_times, bc_v, bc_rho, bc_T, bc):
         bc[j, 2] = rho * K_B_SI * T / M_P_SI
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, parallel=True)
 def _step_euler_2d(
     U,
     U_new,
@@ -1899,8 +1901,6 @@ def _step_euler_2d(
     right,
     q,
     shocks,
-    slopes_r,
-    slopes_lon,
     flux_r,
     flux_lon,
 ):
@@ -1924,7 +1924,7 @@ def _step_euler_2d(
         Whether to use PLM reconstruction.
     left, right : ndarray
         Index of the cell on each side of every longitude, or -1 at an open side.
-    q, shocks, slopes_r, slopes_lon, flux_r, flux_lon : ndarray
+    q, shocks, flux_r, flux_lon : ndarray
         Work arrays.
 
     Returns
@@ -1934,15 +1934,20 @@ def _step_euler_2d(
     nlon = U.shape[0]
     nr = U.shape[1]
     _primitives_2d(U, r, gamma, q)
-    for j in range(nlon):
-        _radial_fluxes_2d(q[j], nr, gamma, use_plm, slopes_r, flux_r[j])
+    # The loops over longitude or radius run in parallel, each with its own slopes
+    for j_ in prange(nlon):
+        j = np.int64(j_)
+        slopes = np.empty((nr, 4))
+        _radial_fluxes_2d(q[j], nr, gamma, use_plm, slopes, flux_r[j])
         _flag_radial_shocks(q[j], shocks[j])
-    for i in range(1, nr):
+    for i in prange(1, nr):
+        slopes = np.empty((nlon, 4))
         _azimuthal_fluxes_2d(
-            q, i, gamma, use_plm, left, right, shocks, slopes_lon, flux_lon[i]
+            q, i, gamma, use_plm, left, right, shocks, slopes, flux_lon[i]
         )
 
-    for j in range(nlon):
+    for j_ in prange(nlon):
+        j = np.int64(j_)
         # Face on the right of this longitude
         jp = right[j] if right[j] >= 0 else nlon + j
         for i in range(1, nr):
@@ -2481,8 +2486,6 @@ def _run_hydro_2d(
     U2 = np.empty_like(U)
     q = np.empty((nlon, nr, 4))
     shocks = np.zeros((nlon, nr), dtype=np.bool_)
-    slopes_r = np.empty((nr, 4))
-    slopes_lon = np.empty((nlon, 4))
     flux_r = np.empty((nlon, nr + 1, 4))
     flux_lon = np.zeros((nr, 2 * nlon, 4))
     bc = np.empty((nlon, 3))
@@ -2534,8 +2537,6 @@ def _run_hydro_2d(
                     right,
                     q,
                     shocks,
-                    slopes_r,
-                    slopes_lon,
                     flux_r,
                     flux_lon,
                 )
@@ -2555,8 +2556,6 @@ def _run_hydro_2d(
                     right,
                     q,
                     shocks,
-                    slopes_r,
-                    slopes_lon,
                     flux_r,
                     flux_lon,
                 )
@@ -2582,8 +2581,6 @@ def _run_hydro_2d(
                     right,
                     q,
                     shocks,
-                    slopes_r,
-                    slopes_lon,
                     flux_r,
                     flux_lon,
                 )
@@ -3689,6 +3686,26 @@ def _move_tracers_3d(
     return p_step_idx, previous_particle_time
 
 
+@njit(cache=NUMBA_CACHE, parallel=True)
+def _average_3d(U, U2):
+    """Replace U with the mean of U and U2, in parallel over longitude."""
+    for j in prange(U.shape[0]):
+        for k in range(U.shape[1]):
+            for i in range(U.shape[2]):
+                for m in range(U.shape[3]):
+                    U[j, k, i, m] = 0.5 * (U[j, k, i, m] + U2[j, k, i, m])
+
+
+@njit(cache=NUMBA_CACHE, parallel=True)
+def _copy_3d(U, U1):
+    """Copy U1 into U, in parallel over longitude."""
+    for j in prange(U.shape[0]):
+        for k in range(U.shape[1]):
+            for i in range(U.shape[2]):
+                for m in range(U.shape[3]):
+                    U[j, k, i, m] = U1[j, k, i, m]
+
+
 @njit(cache=NUMBA_CACHE, nogil=True)
 def _run_hydro_3d(
     U,
@@ -3900,10 +3917,10 @@ def _run_hydro_3d(
                     flux_lon,
                     flux_lat,
                 )
-                U[:, :, :, :] = 0.5 * (U + U2)
+                _average_3d(U, U2)
                 _set_boundary_3d(U, bc, gamma)
             else:
-                U[:, :, :, :] = U1
+                _copy_3d(U, U1)
             time += dt
             p_step_idx, previous_particle_time = _move_tracers_3d(
                 time,

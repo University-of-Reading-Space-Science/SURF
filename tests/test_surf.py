@@ -613,8 +613,6 @@ def test_hydro_2d_step_conserves_mass_energy_and_angular_momentum():
         solver.right,
         np.empty((nlon, nr, 4)),
         np.zeros((nlon, nr), dtype=bool),
-        np.empty((nr, 4)),
-        np.empty((nlon, 4)),
         flux_r,
         np.zeros((nr, 2 * nlon, 4)),
     )

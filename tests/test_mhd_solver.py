@@ -521,8 +521,6 @@ def test_mhd_2d_step_conserves_mass_energy_and_momentum_and_adds_no_divergence()
         False,
         *sides,
         q,
-        np.empty((nr, 8)),
-        np.empty((nlon, 8)),
         flux_r,
         np.zeros((nr, 2 * nlon, 7)),
         emf,
