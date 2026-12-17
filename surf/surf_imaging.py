@@ -24,7 +24,17 @@ class SyntheticImager:
     Class to generate synthetic heliospheric images from SURF model output.
     """
 
-    def __init__(self, observer, pa=90.0, elon_min=5.0, elon_max=30.0):
+    def __init__(
+            self,
+            observer,
+            pa=90.0,
+            elon_min=5.0,
+            elon_max=30.0,
+            dz=0.35,
+            de=0.1,
+            z_min=0.01,
+            z_max=2.0,
+    ):
         """
         Parameters
         ----------
@@ -38,6 +48,17 @@ class SyntheticImager:
         elon_max : float, optional
             Maximum elongation of the field of view, in degrees. Default is 30.0.
             Must be greater than elon_min, and both values must have the same sign.
+        de : float, optional
+            Elongation step in degrees. Default is 0.1.
+        dz : float, optional
+            Line-of-sight distance step in solar radii. Default is 0.35. Must be positive and
+            smaller than the line-of-sight extent (z_max - z_min).
+        z_min : float, optional
+            Minimum line-of-sight distance from the observer, in solar radii. Default is 0.01.
+            Must be positive.
+        z_max : float, optional
+            Maximum line-of-sight distance from the observer, in AU. Default is 2.0.
+            Must be positive and greater than z_min.
         """
         if elon_min <= 0:
             raise ValueError(f"elon_min ({elon_min}) must be positive. ")
@@ -47,11 +68,36 @@ class SyntheticImager:
             raise ValueError(
                 f"elon_min ({elon_min}) must be less than elon_max ({elon_max})."
             )
+        if dz <= 0:
+            raise ValueError(f"dz ({dz}) must be positive.")
+        if de <= 0:
+            raise ValueError(f"de ({de}) must be positive.")
+        if z_min <= 0:
+            raise ValueError(f"z_min ({z_min}) must be positive.")
+        if z_max <= 0:
+            raise ValueError(f"z_max ({z_max}) must be positive.")
+        # z_min is in solar radii and z_max is in AU, so compare in common units.
+        z_max_rs = (z_max * u.AU).to_value(u.solRad)
+        if z_min >= z_max_rs:
+            raise ValueError(
+                f"z_min ({z_min} solar radii) must be less than z_max "
+                f"({z_max} AU = {z_max_rs:.2f} solar radii)."
+            )
+        if dz >= z_max_rs - z_min:
+            raise ValueError(
+                f"dz ({dz} solar radii) must be smaller than the line-of-sight extent "
+                f"z_max - z_min ({z_max_rs - z_min:.2f} solar radii)."
+            )
+        if elon_min < 4 and dz > 0.35:
+            raise ValueError(
+                "dz must be less than or equal to 0.35 solar radii when "
+                "elon_min is below 4 degrees."
+            )
 
         if (pa < 0) | (pa > 360):
             raise ValueError(f"pa ({pa}) must be in the range of 0 to 360. ")
 
-        self.sigma_e = 7.95 * 10 ** (-30) * u.m**2 / u.steradian
+        self.sigma_e = 7.95 * 10 ** (-30) * u.m ** 2 / u.steradian
         self.u_ld = 0.63  # Limb darkening coefficient. For 5500 angstroms.
 
         # Store the pa.
@@ -64,12 +110,16 @@ class SyntheticImager:
         self.position.lat = self.position.lat.to(u.rad)
 
         # Set up elongation arrays (time-independent)
-        self.e_min, self.e_max, self.e, self.de = self.elon_grid(elon_min, elon_max)
+        self.e_min, self.e_max, self.e, self.de = self.elon_grid(
+            elon_min, elon_max, de=de
+        )
 
         # Set up LOS distance arrays (time-independent)
         # Note - if you want to look at TS theory, it helps to have Z(elon), so you can define Z
         # to be on the TS and vary as distance away from the TS. Not necessary for this though.
-        self.z_min, self.z_max, self.z, self.dz = self.los_distance_grid()
+        self.z_min, self.z_max, self.z, self.dz = self.los_distance_grid(
+            dz=dz, z_min=z_min, z_max=z_max
+        )
 
         # Create mesh grid as these don't change with time
         self.e_grid, self.z_grid = np.meshgrid(self.e, self.z)
@@ -130,47 +180,71 @@ class SyntheticImager:
         cos_chi = (r_op**2 + r_p**2 - r_o**2) / (2.0 * r_p * r_op)
         self.chi_grid = np.arccos(np.clip(cos_chi, -1.0, 1.0))
 
-        # Compute the angular halfwidth of the Sun from the observer's position
-        self.omega = self.compute_omega(time_step)
+        # Compute the angular halfwidth of the sun from each LOS element
+        self.omega = np.arcsin(np.clip((const.R_sun / self.r_grid).decompose().value, 0, 1)) * u.rad
 
         # Compute the geometric factor for each LOS element
         self.g, self.gr, self.gt, self.gp = self.compute_ts_intensity_factors()
 
-    def elon_grid(self, elon_min=5.0, elon_max=30.0):
+    def elon_grid(self, elon_min=5.0, elon_max=30.0, de=0.1):
         """
         Set up the elongation grid for the synthetic imager.
+
+        Parameters
+        ----------
+        elon_min : float
+            Minimum elongation in degrees.
+        elon_max : float
+            Maximum elongation in degrees.
+        de : float
+            Elongation step in degrees.
         """
 
         # Define field of view using absolute elongation values
         elon_min = np.deg2rad(elon_min) * u.rad
         elon_max = np.deg2rad(elon_max) * u.rad
-        de = np.deg2rad(0.1) * u.rad
-        elon = np.arange(elon_min.value, elon_max.value + de.value, de.value) * de.unit
+        de = np.deg2rad(de) * u.rad
+
+        n_steps = int(np.round((elon_max.value - elon_min.value) / de.value))
+        elon = np.linspace(
+            elon_min.value,
+            elon_min.value + n_steps * de.value,
+            n_steps + 1,
+        ) * de.unit
 
         return elon_min, elon_max, elon, de
 
-    def los_distance_grid(self):
+    def los_distance_grid(self, dz=0.35, z_min=0.01, z_max=2.0):
         """
-        Set up the line of sight distance grid for the synthetic imager.
+        Set up the line-of-sight distance grid for the synthetic imager.
+
+        Parameters
+        ----------
+        dz : float
+            Line-of-sight distance step in solar radii. Default is 0.35.
+        z_min : float
+            Minimum line-of-sight distance from the observer, in solar radii. Default is 0.01.
+        z_max : float
+            Maximum line-of-sight distance from the observer, in AU. Default is 2.0.
+
+        Returns
+        -------
+        tuple
+            (z_min, z_max, z, dz) as astropy Quantities in metres, where z is the array of
+            line-of-sight distances.
         """
-        z_min = 0.01 * u.solRad.to(u.m) * u.m
-        z_max = 2.0 * u.AU.to(u.m) * u.m
-        dz = 0.35 * u.solRad.to(u.m) * u.m
-        z = np.arange(z_min.value, z_max.value + dz.value, dz.value) * dz.unit
+        z_min = z_min * u.solRad.to(u.m) * u.m
+        z_max = z_max * u.AU.to(u.m) * u.m
+        dz = dz * u.solRad.to(u.m) * u.m
+
+        n_steps = int(np.round((z_max.value - z_min.value) / dz.value))
+        z = np.linspace(
+            z_min.value,
+            z_min.value + n_steps * dz.value,
+            n_steps + 1,
+        ) * dz.unit
 
         return z_min, z_max, z, dz
-
-    def compute_omega(self, time_step):
-        """
-        Compute the angular halfwidth of the Sun from the observer's position.
-        Returns:
-            omega: astropy.units.Quantity with units of radians, giving the angular halfwidth of
-                   the Sun from the observer's position.
-        """
-
-        # Sun center to observer vector:
-        omega = np.arcsin(const.R_sun / self.position.r[time_step])
-        return omega
 
     def van_de_hulst_coeffs(self):
         """
@@ -204,7 +278,7 @@ class SyntheticImager:
         Compute Thomson Scattering intensity factors for this FoV. Following equations in Xiong et
         al. 2013.
         Returns:
-            tuple: Total, Radial and Tangential geometry factors (g, gr, gt)
+            tuple: Total, Radial, Tangential and Auxillary geometry factors (g, gr, gt, gp)
         """
 
         scatter_coeff = np.pi * self.sigma_e / 2
@@ -255,8 +329,9 @@ class SyntheticImager:
         """
         Compute the total, radial, tangential and polarized intensity profiles for each LoS.
         """
-        # Check that the model is compatible with this FoV.
+        # Check that the model is compatible with this Observer and FoV.
         self._check_latitude_compatibility(model)
+        self._check_time_compatibility(model)
 
         # Update FOV geometry for the observer position at this time step
         self._compute_fov_geometry(time_step)
@@ -336,8 +411,9 @@ class SyntheticImager:
         Compute the time-elongation intensity map for a given model instance.
         """
 
-        # Check that the model is compatible with this FoV.
+        # Check that the model is compatible with this Observer and FoV.
         self._check_latitude_compatibility(model)
+        self._check_time_compatibility(model)
 
         time_out = model.SURFlat[0].time_out
         jmap = np.full((self.e.size, time_out.size), np.nan)
@@ -423,8 +499,9 @@ class SyntheticImager:
         Use image processing techniques to track the CME front in the differenced Jmap. This code is
         still experimental and may not work as expected.
         """
-        # Check that the model is compatible with this FoV.
+        # Check that the model is compatible with this Observer and FoV.
         self._check_latitude_compatibility(model)
+        self._check_time_compatibility(model)
 
         # Check a ConeCME object exists.
         if not model.SURFlat[0].cmes:
@@ -656,6 +733,19 @@ class SyntheticImager:
 
             # Update the latitude check flag
             self._latitude_compatible_check = True
+
+    def _check_time_compatibility(self, model):
+        """Ensure observer positions correspond to the model output times."""
+        model_times = model.SURFlat[0].time_init + model.SURFlat[0].time_out
+
+        if self.position.time.size != model_times.size or not np.all(
+                self.position.time == model_times
+        ):
+            raise ValueError(
+                "The observer ephemeris times must match the model output times "
+                "exactly. Build the Observer using "
+                "model.time_init + model.time_out."
+            )
 
     def plot_los_3d(self, time_step, ert):
         """Plot a line of sight in heliocentric spherical-polar coordinates.
