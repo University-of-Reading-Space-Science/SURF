@@ -152,33 +152,27 @@ def boundary_for_longitude(model, i):
     }
 
 
-def gold_hoyle_boundary(cme_params, times, lon_corners, lon_centres):
-    """Return the inner-boundary field of the Gold-Hoyle flux ropes of cone CMEs.
+def gold_hoyle_boundary(cme_params, times, lon_corners, lon_centres, lat=0.0):
+    """Return the inner-boundary field of the Gold-Hoyle flux ropes of cone CMEs, for a plane.
 
-    Each rope fills its cone CME as the CME passes through the inner boundary in the
-    solar equatorial plane: a sphere in the cone, as for the plasma of the CME. Inside
-    it, at normalised distance rho from the centre of the sphere, the field is that of
-    a Gold-Hoyle (uniform twist) flux rope,
+    The ropes are those of the three-dimensional solver (:func:`gold_hoyle_volume`),
+    cut along the plane of the solver at latitude ``lat``: each fills the sphere of its
+    cone as the CME passes through the inner boundary, with its axis perpendicular to
+    the direction of the CME, at the tilt angle from east (T) towards north (N), and its
+    field falls smoothly to zero over the outer half of the radius of the sphere, where
+    it closes on itself. A plane therefore carries the same rope as a volume.
 
-        B_axial = B0 / (1 + (tau rho)**2),  B_poloidal = H B0 tau rho / (1 + (tau rho)**2),
-
-    where tau is the twist at the edge of the rope and H its handedness. The axis lies in
-    the plane perpendicular to the radial direction, at the tilt angle from the
-    direction of increasing longitude (T) towards the north (N).
-
-    In the plane, the field can only vary in radius and longitude, so the part of the
-    axial field that lies in the plane, B0 cos(tilt) along T, is left out: its flux
-    would have to return to the Sun through the legs of the rope. The poloidal field in
-    the plane is given by a flux function, which keeps its divergence at zero. Bn holds
-    the rest.
+    The field in the plane is given by a flux function psi, with Br = dpsi / r dphi: the
+    integral in longitude of the Br of the ropes along the boundary, from where there is
+    none. Bt follows as psi is carried in through the boundary, and Bn is that of the
+    ropes. At the equator, for a CME aimed at it, Bn does not change with latitude, so
+    the field in the plane has no divergence of its own, and the plane holds the field
+    of the volume exactly; elsewhere it holds the part of it that a plane can.
 
     For the ropes that are to be in balance with the plasma of their CME, the drop in gas
-    pressure that balances them is returned. The total pressure at the edge of a rope
-    is then that of its CME without the rope, and inside the rope the gas pressure
-    gradient, the magnetic pressure gradient and the tension of the poloidal field in
-    the plane are in balance. A rope whose axis points north is force free, and needs
-    the same drop throughout. The field of a rope whose axis lies in the plane is along
-    n, with no tension, and needs a drop of its magnetic pressure.
+    pressure that balances them is returned, as for :func:`gold_hoyle_volume`:
+    Gold-Hoyle ropes are force free, so the drop is B0**2 / (2 mu0 (1 + tau**2))
+    throughout, scaled down with the potential in the outer half of the sphere.
 
     Parameters
     ----------
@@ -189,6 +183,8 @@ def gold_hoyle_boundary(cme_params, times, lon_corners, lon_centres):
     lon_corners, lon_centres : ndarray
         Longitudes of the corners of the cells and of their centres, in rad, in the
         frame of the model.
+    lat : float, optional
+        Latitude of the plane, in rad.
 
     Returns
     -------
@@ -200,74 +196,45 @@ def gold_hoyle_boundary(cme_params, times, lon_corners, lon_centres):
         Drop in gas pressure that balances the ropes, at the cell centres, in Pa, with
         the shape of ``bn``.
     """
-    psi = np.zeros((len(times), len(lon_corners)))
-    bn = np.zeros((len(times), len(lon_centres)))
-    pressure = np.zeros((len(times), len(lon_centres)))
-    for cme in np.atleast_2d(cme_params):
-        b0, tilt, handedness, twist = cme[15], cme[16], cme[17], cme[18]
-        if b0 == 0:
-            continue
-        r0 = cme[5] * 1e3
-        radius = cme[6] * 1e3
-        thickness = cme[7] * 1e3
-        # The speed at which the sphere of the cone moves through the boundary
-        if cme[10]:
-            speed = (2 * radius + thickness) / cme[11]
-        else:
-            speed = cme[4] * 1e3
-        height = speed * (times - cme[0])
-        # Distance from the centre of the sphere to the boundary, positive while the front
-        # of the sphere is passing, with the middle that the thickness adds
-        ahead = np.where(
-            height < radius,
-            radius - height,
-            np.where(height <= radius + thickness, 0.0, radius + thickness - height),
-        )
-        passing = (height >= 0) & (height <= 2 * radius + thickness)
-        radial = (ahead / radius)[:, None]
-
-        def place(lon, cme=cme, passing=passing, radial=radial, r0=r0, radius=radius):
-            offset = (lon - cme[1] + np.pi) % (2 * np.pi) - np.pi
-            angle = np.arccos(np.clip(np.cos(cme[2]) * np.cos(offset), -1.0, 1.0))
-            lateral = np.where(
-                angle < 0.5 * np.pi, r0 * np.tan(np.minimum(angle, 1.5)), np.inf
-            )
-            rho2 = radial**2 + (lateral / radius)[None, :] ** 2
-            return rho2, passing[:, None] & (rho2 <= 1.0)
-
-        rho2, inside = place(np.asarray(lon_corners, dtype=float))
-        scale = handedness * np.sin(tilt) * b0 * radius / (2 * twist)
-        psi += np.where(
-            inside,
-            scale * (np.log1p(twist**2) - np.log1p(twist**2 * np.minimum(rho2, 1.0))),
-            0.0,
-        )
-        rho2, inside = place(np.asarray(lon_centres, dtype=float))
-        profile = b0 / (1 + twist**2 * np.minimum(rho2, 1.0))
-        field = profile * (np.sin(tilt) - handedness * np.cos(tilt) * twist * radial)
-        bn += np.where(inside, field, 0.0)
-        if cme[19]:
-            plane2 = (np.sin(tilt) * profile * twist) ** 2 * np.minimum(rho2, 1.0)
-            # Tension of the poloidal field, integrated from the point to the edge
-            tension = (np.sin(tilt) * b0) ** 2 * (
-                1 / (1 + twist**2 * np.minimum(rho2, 1.0)) - 1 / (1 + twist**2)
-            )
-            drop = (field**2 + plane2 - tension) / (2 * MU0)
-            pressure += np.where(inside, drop, 0.0)
-    return psi, bn, pressure
+    times = np.asarray(times, dtype=float)
+    lon_corners = np.asarray(lon_corners, dtype=float)
+    lon_centres = np.asarray(lon_centres, dtype=float)
+    ropes, _, pressure = gold_hoyle_volume(
+        cme_params, times, lon_centres, np.array([float(lat)])
+    )
+    psi = np.zeros((times.size, lon_corners.size))
+    bn = np.zeros((times.size, lon_centres.size))
+    if not len(ropes):
+        return psi, bn, pressure[:, 0, :]
+    # Br along the whole circle of the boundary, finely, from which psi is integrated
+    fine = np.linspace(-np.pi, np.pi, 8193)
+    br = np.zeros((times.size, fine.size))
+    _rope_plane(times, fine, lon_centres, float(lat), ropes, br, bn)
+    step = ropes[0, 6] * (fine[1] - fine[0])
+    flux = np.zeros_like(br)
+    flux[:, 1:] = np.cumsum(0.5 * (br[:, 1:] + br[:, :-1]) * step, axis=1)
+    # The ropes close on themselves, so psi returns to zero beyond them; spread what
+    # the integration leaves over the ropes, in proportion to |Br|, so that it does
+    weight = np.cumsum(np.abs(br), axis=1)
+    total = np.maximum(weight[:, -1:], np.finfo(float).tiny)
+    flux -= flux[:, -1:] * weight / total
+    wrapped = (lon_corners + np.pi) % (2 * np.pi) - np.pi
+    for i in np.flatnonzero(np.abs(br).max(axis=1) > 0):
+        psi[i] = np.interp(wrapped, fine, flux[i])
+    return psi, bn, pressure[:, 0, :]
 
 
 def gold_hoyle_volume(cme_params, times, lon, lat):
     """Return the Gold-Hoyle flux ropes of cone CMEs for the three-dimensional solver.
 
-    Each rope fills the sphere of its cone as the CME passes through the inner boundary,
-    as for :func:`gold_hoyle_boundary`, but in three dimensions: its axis lies
-    perpendicular to the direction of the CME, at the tilt angle from east towards
-    north, and the whole of its field is kept. Over the outer half of the radius of the
-    sphere, the field falls smoothly to zero and closes on itself. Gold-Hoyle ropes are
-    force free, so a rope that is to be in balance with the plasma of its CME needs the
-    same drop in gas pressure throughout, B0**2 / (2 mu0 (1 + tau**2)), scaled down
-    with its potential in the outer half.
+    Each rope fills the sphere of its cone as the CME passes through the inner boundary:
+    its axis lies perpendicular to the direction of the CME, at the tilt angle from east
+    towards north, and the whole of its field is kept. Over the outer half of the radius
+    of the sphere, the field falls smoothly to zero and closes on itself. Gold-Hoyle
+    ropes are force free, so a rope that is to be in balance with the plasma of its CME
+    needs the same drop in gas pressure throughout, B0**2 / (2 mu0 (1 + tau**2)),
+    scaled down with its potential in the outer half. The two-dimensional solver takes
+    a cut through these ropes (:func:`gold_hoyle_boundary`).
 
     Parameters
     ----------
@@ -3451,6 +3418,43 @@ def _rope_field_3d(radius, lon, lat, t, ropes):
         -bx * sp + by * cp,
         -bx * sl * cp - by * sl * sp + bz * cl,
     )
+
+
+@njit(cache=NUMBA_CACHE)
+def _rope_plane(times, lon_fine, lon_centres, lat, ropes, br, bn):
+    """Evaluate the flux ropes on the inner boundary of a plane at latitude lat.
+
+    Parameters
+    ----------
+    times : ndarray
+        Model times, in s.
+    lon_fine, lon_centres : ndarray
+        Longitudes at which Br is wanted, and of the centres of the cells, in rad.
+    lat : float
+        Latitude of the plane, in rad.
+    ropes : ndarray
+        The flux ropes, as for :func:`_rope_potential_3d`, all at the same boundary.
+    br, bn : ndarray
+        Br at lon_fine and Bn at the centres, with shapes (len(times), len(lon_fine))
+        and (len(times), len(lon_centres)), filled in place.
+
+    Returns
+    -------
+    None
+    """
+    radius = ropes[0, 6]
+    for i in range(times.size):
+        active = False
+        for c in range(ropes.shape[0]):
+            height = ropes[c, 5] * (times[i] - ropes[c, 0])
+            if 0.0 <= height <= 2 * ropes[c, 3] + ropes[c, 4]:
+                active = True
+        if not active:
+            continue
+        for j in range(lon_fine.size):
+            br[i, j] = _rope_field_3d(radius, lon_fine[j], lat, times[i], ropes)[0]
+        for j in range(lon_centres.size):
+            bn[i, j] = _rope_field_3d(radius, lon_centres[j], lat, times[i], ropes)[2]
 
 
 @njit(cache=NUMBA_CACHE)

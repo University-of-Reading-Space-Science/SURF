@@ -2400,6 +2400,7 @@ class SURF:
                 self.model_time.to_value(u.s),
                 np.concatenate([lon - half, lon + half]),
                 lon,
+                lat=self.latitude.to_value(u.rad),
             )
             options["rope_flux"] = psi
             options["bn"] = options["bn"] + bn

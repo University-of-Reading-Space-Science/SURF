@@ -717,7 +717,46 @@ def test_surf_mhd_2d_needs_the_sidereal_frame_and_a_wind_faster_than_fast_waves(
 # ----------------------------------------------------------------------------
 
 
-def test_gold_hoyle_boundary_gives_the_rope_inside_the_cone_only():
+def _middle_of_passage(params):
+    """Time at which the sphere of a cone CME is centred on the inner boundary."""
+    radius, thickness, duration = params[6] * 1e3, params[7] * 1e3, params[11]
+    return (radius + thickness / 2) / ((2 * radius + thickness) / duration)
+
+
+@pytest.mark.parametrize("tilt", [90, 0, 30])
+def test_gold_hoyle_boundary_is_the_equatorial_cut_of_the_3d_rope(tilt):
+    cme = s.ConeCME(
+        t_launch=0 * u.s,
+        width=60 * u.deg,
+        flux_rope_field=800 * u.nT,
+        flux_rope_tilt=tilt * u.deg,
+        flux_rope_twist=2.0,
+    )
+    cme.longitude_surf = 0 * u.rad
+    params = np.array([cme.parameter_array(None)])
+    middle = _middle_of_passage(params[0])
+    times = np.array([-1000.0, 0.4 * middle, middle, 1.5 * middle, 2 * middle + 1000.0])
+    lon = np.linspace(-0.6, 0.6, 241)
+    half = 0.5 * (lon[1] - lon[0])
+    corners = np.concatenate([lon - half, lon + half])
+    psi, bn, _ = gold_hoyle_boundary(params, times, corners, lon)
+
+    # Nothing before or after the CME, or outside its cone
+    assert not psi[[0, 4]].any() and not bn[[0, 4]].any()
+    outside = np.abs(corners) > np.deg2rad(30.5)
+    np.testing.assert_allclose(psi[1:4, outside], 0, rtol=0, atol=1e-12 * np.abs(psi).max())
+    assert not bn[1:4, np.abs(lon) > np.deg2rad(30.5)].any()
+    # The field in the plane is that of the 3D rope at the equator: Bn exactly, and
+    # Br, from the flux function, to within the differencing of the two
+    ropes, _, _ = gold_hoyle_volume(params, times, lon, np.array([0.0]))
+    radius = ropes[0, 6]
+    volume = np.array([[_rope_field_3d(radius, x, 0.0, t, ropes) for x in lon] for t in times])
+    np.testing.assert_allclose(bn, volume[..., 2], rtol=0, atol=1e-6 * 800e-9)
+    br = (psi[:, 241:] - psi[:, :241]) / (radius * 2 * half)
+    np.testing.assert_allclose(br, volume[..., 0], rtol=0, atol=5e-3 * 800e-9)
+
+
+def test_gold_hoyle_boundary_gives_a_gold_hoyle_core():
     cme = s.ConeCME(
         t_launch=0 * u.s,
         width=60 * u.deg,
@@ -727,30 +766,24 @@ def test_gold_hoyle_boundary_gives_the_rope_inside_the_cone_only():
     )
     cme.longitude_surf = 0 * u.rad
     params = np.array([cme.parameter_array(None)])
-    radius = cme.radius.to_value(u.m)
-    # The sphere of the cone is centred on the boundary halfway through its passage
-    middle = (radius + cme.thickness.to_value(u.m) / 2) / (
-        (2 * radius + cme.thickness.to_value(u.m)) / cme.fixed_duration.to_value(u.s)
-    )
-    times = np.array([-1000.0, middle, 2 * middle + 1000.0])
     lon = np.linspace(-0.6, 0.6, 241)
-    psi, bn, _ = gold_hoyle_boundary(params, times, lon, lon)
-
-    # Nothing before or after the CME, or outside its cone
-    assert not psi[[0, 2]].any() and not bn[[0, 2]].any()
-    outside = np.abs(lon) > np.deg2rad(30)
-    assert not psi[1, outside].any() and not bn[1, outside].any()
+    half = 0.5 * (lon[1] - lon[0])
+    psi, bn, _ = gold_hoyle_boundary(
+        params, np.array([_middle_of_passage(params[0])]),
+        np.concatenate([lon - half, lon + half]), lon,
+    )
     # The axial field is along north, with its full strength on the axis
-    np.testing.assert_allclose(bn[1, 120], 800e-9)
-    assert np.all(bn[1, ~outside] > 0)
-    # Across the middle of the rope, the poloidal field is Gold-Hoyle. A right-handed
-    # rope with its axis to the north has Br inwards to the east of its axis.
-    lateral = 21.5 * R_SUN * np.tan(lon)
-    br = np.gradient(psi[1], lateral)
-    rho = lateral / radius
-    expected = -800e-9 * 2.0 * rho / (1 + 4.0 * rho**2)
-    inner = np.abs(rho) < 0.95
-    np.testing.assert_allclose(br[inner], expected[inner], rtol=0, atol=2e-2 * 800e-9)
+    np.testing.assert_allclose(bn[0, 120], 800e-9, rtol=1e-5)
+    # Near its axis the field is Gold-Hoyle, to within the curvature of the rope: Bn
+    # northward, and a right-handed rope with its axis to the north has Br inwards to
+    # the east of it. Over the outer half the field closes, and Bn turns south.
+    radius = cme.radius.to_value(u.m)
+    rho = 21.5 * R_SUN * np.tan(lon) / radius
+    assert np.all(bn[0, np.abs(rho) < 0.5] > 0) and np.any(bn[0, np.abs(rho) > 0.7] < 0)
+    br = (psi[0, 241:] - psi[0, :241]) / (21.5 * R_SUN * 2 * half)
+    core = np.abs(rho) < 0.3
+    for value, expected in ((br, -2.0 * rho / (1 + 4.0 * rho**2)), (bn[0], 1 / (1 + 4.0 * rho**2))):
+        np.testing.assert_allclose(value[core], 800e-9 * expected[core], rtol=0, atol=3e-2 * 800e-9)
 
 
 def test_mhd_2d_carries_a_flux_rope_out_without_changing_it():
@@ -875,8 +908,9 @@ def test_flux_ropes_need_the_2d_mhd_solver_and_sensible_parameters():
         s.ConeCME(flux_rope_field=500 * u.nT, flux_rope_twist=-1)
 
 
-def test_gold_hoyle_boundary_balances_a_force_free_rope_with_a_uniform_pressure_drop():
-    cmes = []
+def test_gold_hoyle_boundary_balances_its_ropes_as_the_3d_solver_does():
+    lon = np.linspace(-0.4, 0.4, 161)
+    core = np.abs(lon) < np.deg2rad(14)
     for tilt in (90, 0):
         cme = s.ConeCME(
             t_launch=0 * u.s,
@@ -886,25 +920,16 @@ def test_gold_hoyle_boundary_balances_a_force_free_rope_with_a_uniform_pressure_
             flux_rope_twist=1.5,
         )
         cme.longitude_surf = 0 * u.rad
-        cmes.append(cme.parameter_array(None))
-    radius = cmes[0][6] * 1e3
-    middle = (radius + cmes[0][7] * 1e3 / 2) / (
-        (2 * radius + cmes[0][7] * 1e3) / cmes[0][11]
-    )
-    lon = np.linspace(-0.4, 0.4, 161)
-    inside = np.abs(lon) < np.deg2rad(28)
-    times = np.array([middle])
-
-    # A rope with its axis to the north is force free: the same drop everywhere
-    _, _, drop = gold_hoyle_boundary(np.array([cmes[0]]), times, lon, lon)
-    np.testing.assert_allclose(drop[0, inside], 300e-9**2 / (2 * MU0 * (1 + 1.5**2)))
-    # The field of a rope along the equator is along n here, with no tension
-    _, bn, drop = gold_hoyle_boundary(np.array([cmes[1]]), times, lon, lon)
-    np.testing.assert_allclose(drop, bn**2 / (2 * MU0), rtol=1e-12)
-    # A rope that is not to be balanced needs no drop
-    unbalanced = cmes[0].copy()
-    unbalanced[19] = False
-    assert not gold_hoyle_boundary(np.array([unbalanced]), times, lon, lon)[2].any()
+        params = np.array([cme.parameter_array(None)])
+        times = np.array([_middle_of_passage(params[0])])
+        _, _, drop = gold_hoyle_boundary(params, times, lon, lon)
+        # The drop of the 3D rope at the equator, uniform across its force-free core
+        _, _, volume = gold_hoyle_volume(params, times, lon, np.array([0.0]))
+        np.testing.assert_allclose(drop, volume[:, 0, :])
+        np.testing.assert_allclose(drop[0, core], 300e-9**2 / (2 * MU0 * (1 + 1.5**2)))
+        # A rope that is not to be balanced needs no drop
+        params[0, 19] = False
+        assert not gold_hoyle_boundary(params, times, lon, lon)[2].any()
 
 
 def test_surf_mhd_2d_balanced_flux_rope_changes_the_cme_less():
