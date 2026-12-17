@@ -778,6 +778,29 @@ def _solve_plane_tracers(shape, tracers_2d):
     return result, tracks
 
 
+def test_hydro_3d_tracers_move_as_those_of_the_2d_solver_on_a_thin_band():
+    """A thin band about the equator carries its tracers as the plane does."""
+    shape = np.zeros(12)
+    shape[[4, 5, 6]] = [0.5, 1.0, 0.5]
+    _, plane = _solve_plane_tracers(shape, tracers_2d=False)
+    r, t_out, v_bc, rho_bc, T_bc, bc_times = _pulse_inputs(shape)
+    group = ({"cme_0_leading": 1}, {"cme_0_leading": [86400.0]}, None, None)
+    band = ss.CompressibleSolver3D(r, np.radians([-0.5, 0.5]), 12, cfl=0.7).solve(
+        t_out,
+        v_bc[:, None, :],
+        rho_bc[:, None, :],
+        T_bc[:, None, :],
+        bc_times,
+        tracers=[[group] * 12],
+        particle_step_times=bc_times,
+    )
+    volume = [column["groups"]["cme_0_leading"] for column in band["particles"][0]]
+    for j in range(12):
+        assert np.isfinite(volume[j]["r"]).any()
+        np.testing.assert_allclose(volume[j]["t"], plane[j]["t"])
+        np.testing.assert_allclose(volume[j]["r"], plane[j]["r"], rtol=1e-3)
+
+
 def test_hydro_2d_tracers_can_move_in_longitude_with_the_plasma():
     """Tracers moving through the plane are pushed away from a pulse, evenly."""
     shape = np.zeros(12)
@@ -1132,6 +1155,26 @@ def test_surf3d_hydro_3d_uniform_wind_matches_hydro():
         )
 
 
+def test_surf3d_hydro_3d_tracks_the_hcs_and_streaklines_as_hydro_does():
+    """In a uniform wind, the tracers of each column move as those of the radial solver."""
+    map_lon = np.linspace(0, 2 * np.pi, 37)
+    b_map = np.ones((19, 1)) * np.sign(np.sin(4 * map_lon + 0.1))[None, :]
+    streaks = np.radians([30.0, 200.0]) * u.rad
+    volume = _surf3d(solver="hydro-3d", b_map=b_map)
+    volume.solve([], streak_carr=streaks)
+    radial = _surf3d(solver="hydro", b_map=b_map)
+    radial.solve([], streak_carr=streaks)
+
+    assert all(model.track_b and model.track_streak for model in volume.SURFlat)
+    for name in ("hcs_particles_r", "streak_particles_r", "b_grid"):
+        stacks = [
+            np.stack([u.Quantity(getattr(m, name)).value for m in model.SURFlat])
+            for model in (volume, radial)
+        ]
+        assert np.isfinite(stacks[1]).any()
+        np.testing.assert_allclose(*stacks, rtol=1e-5)
+
+
 def test_surf3d_meridional_hydro_2d_without_latitude_structure_matches_hydro():
     """The meridional plane is the radial solution at its longitude, with no structure
     in latitude, and spreads a CME in latitude."""
@@ -1190,10 +1233,16 @@ def test_surf3d_hydro_3d_spreads_a_cme_in_latitude(tmp_path):
     quiet = _surf3d(solver="hydro")
     quiet.solve([])
 
-    # The CME is added to the boundary, but is not tracked
-    assert not volume.track_cmes
+    # The CME is added to the boundary, and tracked by tracers that move out along
+    # the columns that it passes through, and only those
+    assert volume.track_cmes
     assert len(volume.SURFlat[0].cmes) == 1
-    assert volume.SURFlat[0].cme_particles_r.shape[0] == 0
+    tracers = _latitude_stack(volume, "cme_particles_r")
+    assert tracers.shape[1] == 1
+    edge = np.flatnonzero(volume.lat > 15 * u.deg)[0]
+    assert np.isfinite(tracers[volume.nlat // 2]).any()
+    assert not np.isfinite(tracers[edge]).any()
+    np.testing.assert_allclose(tracers[::-1], tracers, rtol=1e-9)
 
     # The CME on the equator gives a solution that is mirrored about the equator
     v, vt, vn = (

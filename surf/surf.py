@@ -2285,6 +2285,246 @@ class SURF:
             final_streak_r,
         )
 
+    def _setup_tracer_tracking(self, streak_carr):
+        """
+        Set up the HCS and streakline tracers, once the inputs are prepared.
+
+        Args:
+            streak_carr: An array of Carrington longitudes from which to trace
+                         streaklines, in radians. Empty for none.
+        Returns:
+            Tuple of (n_hcs_max, streak_times): the most HCS crossings at any longitude,
+            and the streakline timing data.
+        """
+        # ======================================================================
+        # Set up the HCS test particle position field
+        # ======================================================================
+        n_hcs_max = 0
+        if self.track_b:
+            # convert Br to polarity
+            self.input_b_ts = np.sign(self.input_b_ts)
+
+            # find the number of HCS crossings at each longitude
+            n_hcs = (abs(np.diff(self.input_b_ts, axis=0)) > 0.01).sum(axis=0)
+
+            # create variables to store the HCS positions
+            n_hcs_max = int(max(n_hcs)) + 1
+            if hasattr(self, "_chunk_n_hcs_max"):
+                n_hcs_max = self._chunk_n_hcs_max
+            self.hcs_particles_r = (
+                np.full((n_hcs_max, self.nt_out, 2, self.nlon), np.nan)
+                * u.dimensionless_unscaled
+            )
+
+        # ======================================================================
+        # Set up the streak lines
+        # ======================================================================
+        if isinstance(streak_carr, u.Quantity) & (streak_carr.size > 0):
+            self.track_streak = True
+            self.streak_lon_r0 = np.ones((len(self.time_out), len(streak_carr)))
+
+            # Chunked runs use the full-run clock here.  This keeps rotation
+            # slots stable between chunks and prevents every chunk from
+            # reinjecting the first-rotation particles.
+            chunk_offset = getattr(self, "_streak_chunk_offset", 0.0 * u.s)
+            full_streak_duration = getattr(
+                self, "_streak_full_duration", self.model_time[-1] - self.model_time[0]
+            )
+            streak_buffertime = getattr(
+                self, "_streak_full_buffertime", self.buffertime
+            )
+            absolute_model_time = self.model_time + chunk_offset
+            nrot = getattr(
+                self,
+                "_streak_nrot",
+                int(
+                    np.ceil(
+                        (full_streak_duration + self.buffertime) / self.rotation_period
+                    )
+                    + 1
+                ),
+            )
+            streak_times = np.ones((self.nlon, len(streak_carr), nrot, 2)) * np.nan
+            # Injection times (in s) set by solve_chunked for the full run
+            full_injection_times = getattr(self, "_streak_injection_times", None)
+            # Work in plain seconds and radians; unit arithmetic inside these loops is slow.
+            model_time_s = absolute_model_time.to_value(u.s)
+            period = self.rotation_period.to_value(u.s)
+            dt = self.dt.to_value(u.s)
+            dlon = self.dlon.to_value(u.rad)
+            buffer_s = streak_buffertime.to_value(u.s)
+            lon_values = np.atleast_1d(self.lon.to_value(u.rad))
+
+            # work out the source longitude at start of spin up
+            for istreak, carr in enumerate(streak_carr):
+                # convert from Carrington longitude to model lon at t=0
+                lon_src = zerototwopi(carr - self.cr_lon_init).to_value(u.rad)
+
+                # Use the full-run spin-up origin and absolute run clock.
+                # This preserves the ordinary solve() rotation numbering.
+                dl_spinup = 2 * np.pi * buffer_s / period
+                lon_0 = zerototwopi(lon_src - dl_spinup)
+                time_from_start = model_time_s + buffer_s
+                streak_lon_t = lon_0 + time_from_start * 2 * np.pi / period
+
+                # save the streakline footpoint longitude on the model time step
+                # Interpolate on the (non-periodic) time axis, then wrap the
+                # angular result. Passing ``period=2*pi`` to np.interp wraps
+                # the x coordinates, which are seconds, and corrupts chunked
+                # streakline footpoints.
+                streak_lon_unwrapped = np.unwrap(streak_lon_t)
+                self.streak_lon_r0[:, istreak] = zerototwopi(
+                    np.interp(
+                        self.time_out.to_value(self.model_time.unit),
+                        self.model_time.to_value(self.model_time.unit),
+                        streak_lon_unwrapped,
+                    )
+                )
+
+                for ilon, lon in enumerate(lon_values):
+                    for irot in range(nrot):
+                        if full_injection_times is not None:
+                            injection_time = full_injection_times[ilon, istreak, irot]
+                            if np.isnan(injection_time):
+                                continue
+                            id_in = np.argmin(abs(model_time_s - injection_time))
+                            if (
+                                id_in > 0
+                                and id_in < len(model_time_s) - 1
+                                and abs(model_time_s[id_in] - injection_time) <= dt / 2
+                            ):
+                                streak_times[ilon, istreak, irot, 0] = id_in
+                            continue
+
+                        target_in = lon - dlon / 2 + 2 * np.pi * irot
+                        # Quantise the crossing on the full run's model-time
+                        # grid, then locate that absolute instant in this
+                        # chunk.  A truncated chunk endpoint must not change
+                        # which model step owns the injection.
+                        crossing_time = (target_in - lon_0) * period / (
+                            2 * np.pi
+                        ) - buffer_s
+                        full_step = np.rint((crossing_time + buffer_s) / dt)
+                        injection_time = -buffer_s + full_step * dt
+                        id_in = np.argmin(abs(model_time_s - injection_time))
+                        id_out = np.argmin(
+                            abs(streak_lon_t - (lon + dlon / 2 + 2 * np.pi * irot))
+                        )
+
+                        # argmin selects an endpoint when this full-run step
+                        # lies outside the current chunk; reject that alias.
+                        is_local_crossing = (
+                            abs(model_time_s[id_in] - injection_time) <= dt / 2
+                        )
+                        if (
+                            id_in > 0
+                            and id_in < len(model_time_s) - 1
+                            and is_local_crossing
+                        ):
+                            streak_times[ilon, istreak, irot, 0] = id_in
+                            streak_times[ilon, istreak, irot, 1] = id_out
+
+            # self.streak_times = streak_times
+            self.streak_particles_r = (
+                np.zeros((self.nt_out, len(streak_carr), nrot, self.nlon))
+                * np.nan
+                * u.dimensionless_unscaled
+            )
+
+        else:
+            streak_times = np.ones((self.nlon, 1, 1, 1)) * np.nan
+
+        return n_hcs_max, streak_times
+
+    def _reset_final_states(self):
+        """Clear the final states of each longitude, which restarts are taken from."""
+        self._final_v_state = {}
+        self._final_cme_r_state = {}
+        self._final_cme_v_state = {}
+        self._final_hcs_r_state = {}
+        self._final_hcs_count_state = {}
+        self._final_streak_r_state = {}
+
+    def _store_longitude_results(self, results):
+        """
+        Store the output of each longitude, as from process_longitude.
+
+        The solvers that advance every longitude together have already stored their
+        plasma grids.
+
+        Args:
+            results: Iterable of the output tuple of each longitude
+        """
+        together = self.solver_2d or self.solver_3d
+        for (
+            i,
+            v,
+            cme_r_bounds,
+            cme_v_bounds,
+            hcs_r,
+            streak_r,
+            rho_out,
+            temp_out,
+            final_v,
+            final_cme_r,
+            final_cme_v,
+            final_hcs_r,
+            final_hcs_count,
+            final_streak_r,
+        ) in results:
+            if not together:
+                self.v_grid[:, :, i] = v * self.kms
+            self.cme_particles_r[:, :, :, i] = cme_r_bounds * u.dimensionless_unscaled
+            self.cme_particles_v[:, :, :, i] = cme_v_bounds * u.dimensionless_unscaled
+            if self.track_b:
+                self.hcs_particles_r[:, :, :, i] = hcs_r * u.dimensionless_unscaled
+            if self.track_streak:
+                self.streak_particles_r[:, :, :, i] = (
+                    streak_r * u.dimensionless_unscaled
+                )
+
+            # Save density and temperature output for compressible solver
+            if self.compressible and not together:
+                self.rho_grid[:, :, i] = rho_out * rho_unit
+                self.temp_grid[:, :, i] = temp_out * u.K
+            self._final_v_state[i] = final_v
+            self._final_cme_r_state[i] = final_cme_r
+            self._final_cme_v_state[i] = final_cme_v
+            if self.track_b and final_hcs_r is not None:
+                self._final_hcs_r_state[i] = final_hcs_r
+                self._final_hcs_count_state[i] = final_hcs_count
+            if self.track_streak and final_streak_r is not None:
+                self._final_streak_r_state[i] = final_streak_r
+
+    def _finish_tracking(self):
+        """Track the CMEs through the solution, and build the field polarity grid."""
+        # Update CMEs positions by tracking through the solution.
+        if self.track_cmes and not getattr(
+            self, "_defer_cme_coordinate_tracking", False
+        ):
+            updated_cmes = []
+            for cme_num, cme in enumerate(self.cmes):
+                cme._track_(self, cme_num)
+                updated_cmes.append(cme)
+
+            self.cmes = updated_cmes
+
+        # Create the bgrid
+        if self.track_b:
+            if self.nlon == 1:
+                lons = np.array([self.lon.value])
+            else:
+                lons = self.lon.value
+
+            self.b_grid = bgrid_from_hcs(
+                self.hcs_particles_r,
+                self.input_b_ts,
+                self.model_time.value,
+                self.time_out.value,
+                self.r.to(u.km).value,
+                lons,
+            )
+
     def _store_tracer_longitudes(self, particle_data, n_cme, n_hcs_max, streak_times):
         """
         Store the longitudes of tracers that moved through the plane with the plasma.
@@ -2868,143 +3108,7 @@ class SURF:
             )
         n_cme_tracers = self._prepare_inputs(cme_list)
 
-        # ======================================================================
-        # Set up the HCS test particle position field
-        # ======================================================================
-        n_hcs_max = 0
-        if self.track_b:
-            # convert Br to polarity
-            self.input_b_ts = np.sign(self.input_b_ts)
-
-            # find the number of HCS crossings at each longitude
-            n_hcs = (abs(np.diff(self.input_b_ts, axis=0)) > 0.01).sum(axis=0)
-
-            # create variables to store the HCS positions
-            n_hcs_max = int(max(n_hcs)) + 1
-            if hasattr(self, "_chunk_n_hcs_max"):
-                n_hcs_max = self._chunk_n_hcs_max
-            self.hcs_particles_r = (
-                np.full((n_hcs_max, self.nt_out, 2, self.nlon), np.nan)
-                * u.dimensionless_unscaled
-            )
-
-        # ======================================================================
-        # Set up the streak lines
-        # ======================================================================
-        if isinstance(streak_carr, u.Quantity) & (streak_carr.size > 0):
-            self.track_streak = True
-            self.streak_lon_r0 = np.ones((len(self.time_out), len(streak_carr)))
-
-            # Chunked runs use the full-run clock here.  This keeps rotation
-            # slots stable between chunks and prevents every chunk from
-            # reinjecting the first-rotation particles.
-            chunk_offset = getattr(self, "_streak_chunk_offset", 0.0 * u.s)
-            full_streak_duration = getattr(
-                self, "_streak_full_duration", self.model_time[-1] - self.model_time[0]
-            )
-            streak_buffertime = getattr(
-                self, "_streak_full_buffertime", self.buffertime
-            )
-            absolute_model_time = self.model_time + chunk_offset
-            nrot = getattr(
-                self,
-                "_streak_nrot",
-                int(
-                    np.ceil(
-                        (full_streak_duration + self.buffertime) / self.rotation_period
-                    )
-                    + 1
-                ),
-            )
-            streak_times = np.ones((self.nlon, len(streak_carr), nrot, 2)) * np.nan
-            # Injection times (in s) set by solve_chunked for the full run
-            full_injection_times = getattr(self, "_streak_injection_times", None)
-            # Work in plain seconds and radians; unit arithmetic inside these loops is slow.
-            model_time_s = absolute_model_time.to_value(u.s)
-            period = self.rotation_period.to_value(u.s)
-            dt = self.dt.to_value(u.s)
-            dlon = self.dlon.to_value(u.rad)
-            buffer_s = streak_buffertime.to_value(u.s)
-            lon_values = np.atleast_1d(self.lon.to_value(u.rad))
-
-            # work out the source longitude at start of spin up
-            for istreak, carr in enumerate(streak_carr):
-                # convert from Carrington longitude to model lon at t=0
-                lon_src = zerototwopi(carr - self.cr_lon_init).to_value(u.rad)
-
-                # Use the full-run spin-up origin and absolute run clock.
-                # This preserves the ordinary solve() rotation numbering.
-                dl_spinup = 2 * np.pi * buffer_s / period
-                lon_0 = zerototwopi(lon_src - dl_spinup)
-                time_from_start = model_time_s + buffer_s
-                streak_lon_t = lon_0 + time_from_start * 2 * np.pi / period
-
-                # save the streakline footpoint longitude on the model time step
-                # Interpolate on the (non-periodic) time axis, then wrap the
-                # angular result. Passing ``period=2*pi`` to np.interp wraps
-                # the x coordinates, which are seconds, and corrupts chunked
-                # streakline footpoints.
-                streak_lon_unwrapped = np.unwrap(streak_lon_t)
-                self.streak_lon_r0[:, istreak] = zerototwopi(
-                    np.interp(
-                        self.time_out.to_value(self.model_time.unit),
-                        self.model_time.to_value(self.model_time.unit),
-                        streak_lon_unwrapped,
-                    )
-                )
-
-                for ilon, lon in enumerate(lon_values):
-                    for irot in range(nrot):
-                        if full_injection_times is not None:
-                            injection_time = full_injection_times[ilon, istreak, irot]
-                            if np.isnan(injection_time):
-                                continue
-                            id_in = np.argmin(abs(model_time_s - injection_time))
-                            if (
-                                id_in > 0
-                                and id_in < len(model_time_s) - 1
-                                and abs(model_time_s[id_in] - injection_time) <= dt / 2
-                            ):
-                                streak_times[ilon, istreak, irot, 0] = id_in
-                            continue
-
-                        target_in = lon - dlon / 2 + 2 * np.pi * irot
-                        # Quantise the crossing on the full run's model-time
-                        # grid, then locate that absolute instant in this
-                        # chunk.  A truncated chunk endpoint must not change
-                        # which model step owns the injection.
-                        crossing_time = (target_in - lon_0) * period / (
-                            2 * np.pi
-                        ) - buffer_s
-                        full_step = np.rint((crossing_time + buffer_s) / dt)
-                        injection_time = -buffer_s + full_step * dt
-                        id_in = np.argmin(abs(model_time_s - injection_time))
-                        id_out = np.argmin(
-                            abs(streak_lon_t - (lon + dlon / 2 + 2 * np.pi * irot))
-                        )
-
-                        # argmin selects an endpoint when this full-run step
-                        # lies outside the current chunk; reject that alias.
-                        is_local_crossing = (
-                            abs(model_time_s[id_in] - injection_time) <= dt / 2
-                        )
-                        if (
-                            id_in > 0
-                            and id_in < len(model_time_s) - 1
-                            and is_local_crossing
-                        ):
-                            streak_times[ilon, istreak, irot, 0] = id_in
-                            streak_times[ilon, istreak, irot, 1] = id_out
-
-            # self.streak_times = streak_times
-            self.streak_particles_r = (
-                np.zeros((self.nt_out, len(streak_carr), nrot, self.nlon))
-                * np.nan
-                * u.dimensionless_unscaled
-            )
-
-        else:
-            streak_times = np.ones((self.nlon, 1, 1, 1)) * np.nan
+        n_hcs_max, streak_times = self._setup_tracer_tracking(streak_carr)
 
         # ======================================================================
         # Solve the time series at each longitude (ALL SOLVERS)
@@ -3015,12 +3119,7 @@ class SURF:
 
         if self.mhd:
             self._allocate_mhd_grids()
-        self._final_v_state = {}
-        self._final_cme_r_state = {}
-        self._final_cme_v_state = {}
-        self._final_hcs_r_state = {}
-        self._final_hcs_count_state = {}
-        self._final_streak_r_state = {}
+        self._reset_final_states()
         if self.solver_2d:
             # The 2D solver advances every longitude together
             results = self._process_plane_compressible(
@@ -3040,73 +3139,8 @@ class SURF:
                 for i in range(self.lon.size)
             )
 
-        # Save the output at each longitude
-        for (
-            i,
-            v,
-            cme_r_bounds,
-            cme_v_bounds,
-            hcs_r,
-            streak_r,
-            rho_out,
-            temp_out,
-            final_v,
-            final_cme_r,
-            final_cme_v,
-            final_hcs_r,
-            final_hcs_count,
-            final_streak_r,
-        ) in results:
-            # The 2D solver has already stored its plasma grids
-            if not self.solver_2d:
-                self.v_grid[:, :, i] = v * self.kms
-            self.cme_particles_r[:, :, :, i] = cme_r_bounds * u.dimensionless_unscaled
-            self.cme_particles_v[:, :, :, i] = cme_v_bounds * u.dimensionless_unscaled
-            if self.track_b:
-                self.hcs_particles_r[:, :, :, i] = hcs_r * u.dimensionless_unscaled
-            if self.track_streak:
-                self.streak_particles_r[:, :, :, i] = (
-                    streak_r * u.dimensionless_unscaled
-                )
-
-            # Save density and temperature output for compressible solver
-            if self.compressible and not self.solver_2d:
-                self.rho_grid[:, :, i] = rho_out * rho_unit
-                self.temp_grid[:, :, i] = temp_out * u.K
-            self._final_v_state[i] = final_v
-            self._final_cme_r_state[i] = final_cme_r
-            self._final_cme_v_state[i] = final_cme_v
-            if self.track_b and final_hcs_r is not None:
-                self._final_hcs_r_state[i] = final_hcs_r
-                self._final_hcs_count_state[i] = final_hcs_count
-            if self.track_streak and final_streak_r is not None:
-                self._final_streak_r_state[i] = final_streak_r
-        # Update CMEs positions by tracking through the solution.
-        if self.track_cmes and not getattr(
-            self, "_defer_cme_coordinate_tracking", False
-        ):
-            updated_cmes = []
-            for cme_num, cme in enumerate(self.cmes):
-                cme._track_(self, cme_num)
-                updated_cmes.append(cme)
-
-            self.cmes = updated_cmes
-
-        # Create the bgrid
-        if self.track_b:
-            if self.nlon == 1:
-                lons = np.array([self.lon.value])
-            else:
-                lons = self.lon.value
-
-            self.b_grid = bgrid_from_hcs(
-                self.hcs_particles_r,
-                self.input_b_ts,
-                self.model_time.value,
-                self.time_out.value,
-                self.r.to(u.km).value,
-                lons,
-            )
+        self._store_longitude_results(results)
+        self._finish_tracking()
 
         if save:
             if tag == "":
@@ -3384,6 +3418,7 @@ class SURF3d:
         mhd_boundary=None,
         mhd_gravity=False,
         frame="synodic",
+        b_map=None,
     ):
         """
         Initialise the SURF3D instance.
@@ -3422,14 +3457,18 @@ class SURF3d:
                     the radial solvers, nothing varies with longitude except at the inner
                     boundary, where the solar wind and the field rotate past the plane.
             track_cmes: Boolean, whether to track CMEs in the simulation. The solvers that
-                        join the latitudes add CMEs at the inner boundary but cannot yet track
-                        them, so they set this to False.
+                        join the latitudes track them with tracers that move out along each
+                        column of the volume, as in the radial solvers.
             mhd_boundary: MHD boundary configuration shared by all radial latitude slices.
                           For 'mhd-3d' and 'mhd-2d', br may also be a map with the shape of
                           v_map, which is interpolated to each latitude as v_map is.
             mhd_gravity: Include solar gravity in each MHD slice.
             frame: String, either 'synodic' or 'sidereal', specifying the rotating frame of
                    reference. Defaults to 'synodic'.
+            b_map: Map of the magnetic polarity at the inner boundary, with the shape of
+                   v_map. No units; only the sign is used. It is interpolated to each
+                   latitude as v_map is, and its HCS crossings are tracked with tracers,
+                   as in SURF.
         """
 
         # Define latitude grid
@@ -3459,7 +3498,6 @@ class SURF3d:
                     f"The '{solver}' solver cannot reach the poles. Reduce the range from "
                     "latitude_min to latitude_max"
                 )
-            self.track_cmes = False
 
         if len(v_map_lat) != len(v_map[:, 1]):
             raise ValueError("v_map_lat and v_map[:, 1] must have the same length")
@@ -3483,6 +3521,24 @@ class SURF3d:
 
             # Interpolate this longitudinal profile to the SURF resolution
             self.v_in.append(np.interp(longs.value, v_map_long.value, vlong) * v_unit)
+
+        # A map of the polarity, to track the HCS, is interpolated in the same way
+        self.b_in = [np.nan] * self.nlat
+        if b_map is not None:
+            b_map = np.asarray(u.Quantity(b_map).value, dtype=float)
+            if b_map.shape != v_map.shape:
+                raise ValueError("b_map must have the shape of v_map")
+            self.b_in = [
+                np.interp(
+                    longs.value,
+                    v_map_long.value,
+                    [
+                        np.interp(thislat.value, v_map_lat.value, b_map[:, ilong])
+                        for ilong in range(len(v_map_long))
+                    ],
+                )
+                for thislat in self.lat
+            ]
 
         # A map of Br at the inner boundary is interpolated to each latitude, as is v_map
         boundaries = [mhd_boundary] * self.nlat
@@ -3516,6 +3572,7 @@ class SURF3d:
             self.SURFlat.append(
                 SURF(
                     v_boundary=self.v_in[i],
+                    b_boundary=self.b_in[i],
                     latitude=self.lat[i],
                     cr_num=cr_num,
                     cr_lon_init=cr_lon_init,
@@ -3538,30 +3595,35 @@ class SURF3d:
                 )
             )
 
-    def solve(self, cme_list):
+    def solve(self, cme_list, streak_carr=empty_array * u.rad):
         """
         Compute the solution of the SURF3d instance.
         Args:
             cme_list: A list of ConeCME objects to solve
+            streak_carr: An array of Carrington longitudes from which to trace
+                         streaklines at every latitude, in radians.
         Returns:
             None
         """
         if self.SURFlat[0].solver_3d:
-            self._solve_volume(cme_list)
+            self._solve_volume(cme_list, streak_carr)
             return
         for model in self.SURFlat:
-            model.solve(cme_list)
+            model.solve(cme_list, streak_carr=streak_carr)
 
-    def _solve_volume(self, cme_list):
+    def _solve_volume(self, cme_list, streak_carr):
         """
-        Compute the solution at every latitude together, with the 3D hydro solver.
+        Compute the solution at every latitude together, with the 3D solvers. The CME,
+        HCS and streakline tracers of each column move out along it, as in the radial
+        solvers.
         Args:
             cme_list: A list of ConeCME objects to solve
+            streak_carr: Carrington longitudes from which to trace streaklines, in rad
         Returns:
             None
         """
-        for model in self.SURFlat:
-            model._prepare_inputs(cme_list)
+        n_cme = [model._prepare_inputs(cme_list) for model in self.SURFlat][0]
+        tracking = [model._setup_tracer_tracking(streak_carr) for model in self.SURFlat]
 
         first = self.SURFlat[0]
         rgrid_km = (first.rrel.value - first.rrel.value[0]) * 695700.0 + first.r[0].to(
@@ -3590,7 +3652,15 @@ class SURF3d:
                 ],
                 axis=1,
             )
-        grids = solve_volume_compressible(
+        # The CME, HCS and streakline tracers of each column, as in the radial solvers
+        tracers = [
+            [
+                model._compressible_tracers(j, n_cme, *tracking[i])
+                for j in range(model.nlon)
+            ]
+            for i, model in enumerate(self.SURFlat)
+        ]
+        *grids, particles = solve_volume_compressible(
             **boundary,
             model_time=first.model_time.value,
             time_out=first.time_out.value,
@@ -3600,6 +3670,7 @@ class SURF3d:
             riemann=_compressible_method_from_solver(self.solver),
             lon=np.atleast_1d(first.lon.to_value(u.rad)),
             dlon=first.dlon.to_value(u.rad),
+            tracers=[[spec[:4] for spec in row] for row in tracers],
             mhd_options=mhd_options,
             extra_output=extra_output,
         )
@@ -3610,6 +3681,21 @@ class SURF3d:
                 setattr(model, name, grid[i] << unit)
             for key, values in extra_output.items():
                 setattr(model, key + "_grid", values[i] << u.T)
+            model._reset_final_states()
+            model._store_longitude_results(
+                model._compressible_longitude_result(
+                    j,
+                    model.v_grid[:, :, j].value,
+                    model.rho_grid[:, :, j].value,
+                    model.temp_grid[:, :, j].value,
+                    particles[i][j],
+                    n_cme,
+                    *tracking[i],
+                    *tracers[i][j][4:],
+                )
+                for j in range(model.nlon)
+            )
+            model._finish_tracking()
 
     def _volume_mhd_options(self):
         """
@@ -5242,6 +5328,7 @@ def solve_volume_compressible(
     riemann="hllc-plm-rk2",
     lon=None,
     dlon=None,
+    tracers=None,
     mhd_options=None,
     extra_output=None,
 ):
@@ -5277,6 +5364,11 @@ def solve_volume_compressible(
         default is for the columns to be equally spaced around 360 degrees.
     dlon : float, optional
         Cell width in longitude, in rad. Required with ``lon``.
+    tracers : list, optional
+        Tracers of each column: one list per latitude, of one entry per longitude, each
+        None or the tuple (num_particles, injection_times, release_times,
+        initial_positions), with positions in km. Each tracer moves out along its own
+        column, as in the radial solvers, and is moved at the model times.
     mhd_options : dict, optional
         For the MHD solver: the inner-boundary Br in T, with the shape of ``v_bc_kms``,
         the rotation rate of the Sun in rad/s (``omega``), the ``gravity`` switch and
@@ -5289,8 +5381,10 @@ def solve_volume_compressible(
     -------
     tuple
         The radial speed in km/s, density in kg/m^3, temperature in K, and the speeds
-        towards increasing longitude and towards the north in km/s. Each has shape
-        (nlat, len(time_out), len(r_grid), nlon).
+        towards increasing longitude and towards the north in km/s, each with shape
+        (nlat, len(time_out), len(r_grid), nlon); and the tracers of each column, one
+        list per latitude of one entry per longitude, each None or a dictionary holding
+        its tracer 'groups', with positions in km.
     """
     from surf.surf_mhd import MHDSolver3D
     from surf.surf_solvers import CompressibleSolver3D
@@ -5310,12 +5404,31 @@ def solve_volume_compressible(
         "dphi": dlon,
     }
     grid = (r_grid * KM_TO_M, lat_edges, v_bc_kms.shape[2])
+    tracers_si = None
+    if tracers is not None:
+        tracers_si = [
+            [
+                None
+                if spec is None or spec[0] is None
+                else (
+                    *spec[:3],
+                    {
+                        name: (np.asarray(positions) * KM_TO_M).tolist()
+                        for name, positions in (spec[3] or {}).items()
+                    },
+                )
+                for spec in row
+            ]
+            for row in tracers
+        ]
     boundary = {
         "t_grid": t_grid,
         "v_bc": v_bc_kms * KM_TO_M,
         "rho_bc": rho_bc_kgm3,
         "T_bc": T_bc_K,
         "bc_times": model_time,
+        "tracers": tracers_si,
+        "particle_step_times": model_time,
         "n_skip": n_spinup,
     }
     if mhd_options is None:
@@ -5337,8 +5450,19 @@ def solve_volume_compressible(
     # Convert to SURF units in place, as these arrays are large
     for key in ("v", "vt", "vn"):
         results[key] /= KM_TO_M
+    particles = [
+        [_tracers_to_km(column) if column is not None else None for column in row]
+        for row in results["particles"]
+    ]
 
-    return results["v"], results["rho"], results["T"], results["vt"], results["vn"]
+    return (
+        results["v"],
+        results["rho"],
+        results["T"],
+        results["vt"],
+        results["vn"],
+        particles,
+    )
 
 
 @jit(nopython=True, nogil=True, cache=surf_constants()["numba_cache"])

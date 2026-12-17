@@ -25,6 +25,7 @@ from surf.surf_solvers import (
     _eval_boundary,
     _mc_limiter,
     _move_tracers_2d,
+    _move_tracers_3d,
     _record_particles,
     _record_tracer_longitudes,
     constant_boundary,
@@ -4214,8 +4215,22 @@ def _run_mhd_3d(
     use_plm,
     rk2,
     out,
+    p_r,
+    p_v,
+    p_active,
+    p_injected,
+    p_inj_times,
+    p_rel_times,
+    p_behaviors,
+    p_positive_time,
+    p_start,
+    p_step_times,
+    rec_r,
+    rec_v,
+    rec_t,
+    rec_on,
 ):
-    """Advance the volume through every output time.
+    """Advance the volume through every output time, with the tracers of its columns.
 
     Parameters
     ----------
@@ -4254,6 +4269,17 @@ def _run_mhd_3d(
         PLM reconstruction and RK2 integration switches.
     out : ndarray
         Plasma and field at each kept output time, as for :func:`_mhd_snapshot_3d`.
+    p_r, p_v, p_active, p_injected : ndarray
+        Tracer positions, speeds, and active and injected flags, updated in place.
+    p_inj_times, p_rel_times, p_behaviors, p_positive_time : ndarray
+        Tracer injection and release times, behaviours and positive-time flags.
+    p_start : ndarray
+        Index of the first tracer of each column, as for :func:`_move_tracers_3d`.
+    p_step_times : ndarray
+        Times at which the tracers are moved, in s.
+    rec_r, rec_v, rec_t, rec_on : ndarray
+        Recorded tracer radii, speeds, times and active flags at each output time,
+        filled in place.
 
     Returns
     -------
@@ -4262,6 +4288,8 @@ def _run_mhd_3d(
     """
     nlon, nlat, nr = U.shape[0], U.shape[1], U.shape[2]
     nt = t_grid.size
+    p_step_idx = np.searchsorted(p_step_times, time, side="right")
+    previous_particle_time = time
     U1 = np.empty_like(U)
     U2 = np.empty_like(U)
     br_1, br_2 = br_f.copy(), br_f.copy()
@@ -4477,7 +4505,25 @@ def _run_mhd_3d(
                 bt_f[:] = bt_1
                 bn_f[:] = bn_1
             time += dt
+            p_step_idx, previous_particle_time = _move_tracers_3d(
+                time,
+                p_step_idx,
+                previous_particle_time,
+                p_r,
+                p_v,
+                p_active,
+                p_injected,
+                p_inj_times,
+                p_rel_times,
+                p_behaviors,
+                p_positive_time,
+                p_start,
+                p_step_times,
+                U,
+                r,
+            )
 
+        _record_particles(time, t_idx, p_r, p_v, p_active, rec_r, rec_v, rec_t, rec_on)
         if t_idx >= n_skip:
             _primitives_mhd_3d(U, br_f, bt_f, bn_f, r, r_int, cos_lat, right, gamma, q)
             _mhd_snapshot_3d(q, t_idx - n_skip, out)
@@ -4624,7 +4670,17 @@ class MHDSolver3D(CompressibleSolver3D):
         return (radial + across + north) / ((hi**3 - lo**3) / 3.0 * self.dphi * dsin)
 
     def solve(
-        self, t_grid, v_bc, rho_bc, T_bc, bc_times, br_bc=None, ropes=None, n_skip=0
+        self,
+        t_grid,
+        v_bc,
+        rho_bc,
+        T_bc,
+        bc_times,
+        br_bc=None,
+        ropes=None,
+        tracers=None,
+        particle_step_times=None,
+        n_skip=0,
     ):
         """Advance the volume through the output times.
 
@@ -4645,6 +4701,10 @@ class MHDSolver3D(CompressibleSolver3D):
             speed of the sphere through the boundary (m/s), the radius of the
             boundary (m), the axial field (T), tilt from east towards north (rad),
             handedness (+1 or -1) and twist.
+        tracers : sequence, optional
+            Tracers of each column, as for :meth:`CompressibleSolver3D.solve`.
+        particle_step_times : array-like, optional
+            Times at which the tracers are moved. Defaults to the output times.
         n_skip : int
             Number of leading output times that are not stored.
 
@@ -4653,7 +4713,8 @@ class MHDSolver3D(CompressibleSolver3D):
         dict
             Output times, radii, and the radial velocity ``v``, density ``rho``,
             temperature ``T``, velocities ``vt`` and ``vn``, and fields ``br``, ``bt``
-            and ``bn``, each with shape (nlat, nt, nr, nlon), in SI units.
+            and ``bn``, each with shape (nlat, nt, nr, nlon), in SI units; and
+            ``'particles'``, the tracers of each column.
         """
         t_grid = np.ascontiguousarray(t_grid, dtype=float)
         bc_times = np.ascontiguousarray(bc_times, dtype=float)
@@ -4702,6 +4763,9 @@ class MHDSolver3D(CompressibleSolver3D):
         self.time = t_grid[0]
 
         out = np.zeros((self.nlat, 8, len(t_grid) - n_skip, self.nr, self.nlon))
+        particles, groups, p_start, steps, records = self._start_volume_tracers(
+            tracers, particle_step_times, t_grid
+        )
         self.time = _run_mhd_3d(
             self.U,
             self.br_faces,
@@ -4734,10 +4798,17 @@ class MHDSolver3D(CompressibleSolver3D):
             self.reconstruction == "plm",
             self.time_integration == "rk2",
             out,
+            *particles,
+            p_start,
+            steps,
+            *records,
         )
         results = {"t": t_grid[n_skip:], "r": self.r}
         for k, name in enumerate(("v", "rho", "T", "vt", "vn", "br", "bt", "bn")):
             results[name] = out[:, k]
+        results["particles"] = self._unpack_volume_tracers(
+            groups, p_start, particles, records
+        )
         results["solver_info"] = {
             "reconstruction": self.reconstruction,
             "time_integration": self.time_integration,

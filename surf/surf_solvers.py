@@ -3602,6 +3602,93 @@ def _step_euler_3d(
     _set_boundary_3d(U_new, bc, gamma)
 
 
+@njit(cache=NUMBA_CACHE)
+def _move_tracers_3d(
+    time,
+    p_step_idx,
+    previous_particle_time,
+    p_r,
+    p_v,
+    p_active,
+    p_injected,
+    p_inj_times,
+    p_rel_times,
+    p_behaviors,
+    p_positive_time,
+    p_start,
+    p_step_times,
+    U,
+    r,
+):
+    """Move the tracers of the volume through the particle steps that have been reached.
+
+    Each tracer stays in its own column of the volume and moves with its radial
+    velocity, as the tracers of the radial solvers do.
+
+    Parameters
+    ----------
+    time : float
+        Current simulation time, in s.
+    p_step_idx : int
+        Index of the next particle step.
+    previous_particle_time : float
+        Time that the tracers have been moved to, in s.
+    p_r, p_v, p_active, p_injected : ndarray
+        Tracer positions, speeds, and active and injected flags, updated in place.
+    p_inj_times, p_rel_times, p_behaviors, p_positive_time : ndarray
+        Tracer injection and release times, behaviours and positive-time flags.
+    p_start : ndarray
+        Index of the first tracer of each column, numbered k * nlon + j for latitude k
+        and longitude j, with the total count appended.
+    p_step_times : ndarray
+        Times of the particle steps, in s.
+    U : ndarray
+        Conserved states, that start with [rho, rho*vr], with shape (nlon, nlat, nr, n).
+    r : ndarray
+        Cell-centre radii.
+
+    Returns
+    -------
+    tuple
+        The index of the next particle step, and the time that the tracers have been
+        moved to.
+    """
+    nlon = U.shape[0]
+    nlat = U.shape[1]
+    if (
+        p_r.size
+        and p_step_idx < p_step_times.size
+        and p_step_times[p_step_idx] <= time + 1e-7 * max(1.0, abs(time))
+    ):
+        next_idx = p_step_idx
+        next_time = previous_particle_time
+        for k in range(nlat):
+            for j in range(nlon):
+                start = p_start[k * nlon + j]
+                stop = p_start[k * nlon + j + 1]
+                if stop == start:
+                    continue
+                next_idx, next_time = _catch_up_particles_huxt_batch(
+                    p_r[start:stop],
+                    p_v[start:stop],
+                    p_active[start:stop],
+                    p_injected[start:stop],
+                    p_inj_times[start:stop],
+                    p_rel_times[start:stop],
+                    p_behaviors[start:stop],
+                    p_positive_time[start:stop],
+                    U[j, k],
+                    r,
+                    p_step_times,
+                    p_step_idx,
+                    previous_particle_time,
+                    time,
+                )
+        p_step_idx = next_idx
+        previous_particle_time = next_time
+    return p_step_idx, previous_particle_time
+
+
 @njit(cache=NUMBA_CACHE, nogil=True)
 def _run_hydro_3d(
     U,
@@ -3631,8 +3718,22 @@ def _run_hydro_3d(
     use_plm,
     rk2,
     out,
+    p_r,
+    p_v,
+    p_active,
+    p_injected,
+    p_inj_times,
+    p_rel_times,
+    p_behaviors,
+    p_positive_time,
+    p_start,
+    p_step_times,
+    rec_r,
+    rec_v,
+    rec_t,
+    rec_on,
 ):
-    """Advance the volume through every output time.
+    """Advance the volume through every output time, with the tracers of its columns.
 
     Parameters
     ----------
@@ -3665,6 +3766,17 @@ def _run_hydro_3d(
     out : ndarray
         Primitive states at each kept output time, with shape (nlat, 5, nt, nr, nlon),
         filled in place. Pressure is replaced by temperature.
+    p_r, p_v, p_active, p_injected : ndarray
+        Tracer positions, speeds, and active and injected flags, updated in place.
+    p_inj_times, p_rel_times, p_behaviors, p_positive_time : ndarray
+        Tracer injection and release times, behaviours and positive-time flags.
+    p_start : ndarray
+        Index of the first tracer of each column, as for :func:`_move_tracers_3d`.
+    p_step_times : ndarray
+        Times at which the tracers are moved, in s.
+    rec_r, rec_v, rec_t, rec_on : ndarray
+        Recorded tracer radii, speeds, times and active flags at each output time,
+        filled in place.
 
     Returns
     -------
@@ -3678,6 +3790,8 @@ def _run_hydro_3d(
     U1 = np.empty_like(U)
     U2 = np.empty_like(U)
     q = np.empty_like(U)
+    p_step_idx = np.searchsorted(p_step_times, time, side="right")
+    previous_particle_time = time
     flux_r = np.empty((nlon, nlat, nr + 1, 5))
     flux_lon = np.zeros((nlat, nr, 2 * nlon, 5))
     flux_lat = np.zeros((nlon, nr, 2 * nlat, 5))
@@ -3791,7 +3905,25 @@ def _run_hydro_3d(
             else:
                 U[:, :, :, :] = U1
             time += dt
+            p_step_idx, previous_particle_time = _move_tracers_3d(
+                time,
+                p_step_idx,
+                previous_particle_time,
+                p_r,
+                p_v,
+                p_active,
+                p_injected,
+                p_inj_times,
+                p_rel_times,
+                p_behaviors,
+                p_positive_time,
+                p_start,
+                p_step_times,
+                U,
+                r,
+            )
 
+        _record_particles(time, t_idx, p_r, p_v, p_active, rec_r, rec_v, rec_t, rec_on)
         if t_idx >= n_skip:
             row = t_idx - n_skip
             _primitives_3d(U, r, cos_lat, gamma, q)
@@ -3914,7 +4046,116 @@ class CompressibleSolver3D(CompressibleSolver):
         # State array [rho, rho*vr, E, rho*r*cos(lat)*vlon, rho*r*vlat] for each column
         self.U = np.zeros((self.nlon, self.nlat, self.nr, 5))
 
-    def solve(self, t_grid, v_bc, rho_bc, T_bc, bc_times, n_skip=0):
+    def _pack_volume_tracers(self, tracers):
+        """Pack the tracers of each column one after another in flat arrays.
+
+        Parameters
+        ----------
+        tracers : sequence, optional
+            One sequence per latitude, of one entry per longitude: None, or the tuple
+            (num_particles, injection_times, release_times, initial_positions).
+
+        Returns
+        -------
+        tuple
+            The flat tracer arrays, the tracer groups of each column, and the index of
+            the first tracer of each column, numbered k * nlon + j for latitude k and
+            longitude j, with the total count appended.
+        """
+        packed = []
+        groups = []
+        p_start = np.zeros(self.nlat * self.nlon + 1, dtype=np.int64)
+        for k in range(self.nlat):
+            for j in range(self.nlon):
+                spec = tracers[k][j] if tracers is not None else None
+                arrays, column_groups = _pack_tracers(
+                    self.r,
+                    self.U[j, k, :, 1] / self.U[j, k, :, 0],
+                    *(spec or (None,) * 4),
+                )
+                packed.append(arrays)
+                groups.append(column_groups)
+                c = k * self.nlon + j
+                p_start[c + 1] = p_start[c] + arrays[0].size
+        particles = tuple(np.concatenate(parts) for parts in zip(*packed, strict=True))
+        return particles, groups, p_start
+
+    def _unpack_volume_tracers(self, groups, p_start, particles, records):
+        """Return the recorded tracers of each column in their groups.
+
+        Parameters
+        ----------
+        groups : list
+            The tracer groups of each column, from :meth:`_pack_volume_tracers`.
+        p_start : ndarray
+            Index of the first tracer of each column, with the total count appended.
+        particles : tuple of ndarray
+            The flat tracer arrays, as left by the run.
+        records : tuple of ndarray
+            Recorded tracer radii, speeds, times and active flags.
+
+        Returns
+        -------
+        list
+            One list per latitude, of one entry per longitude: None, or
+            ``{'groups': ...}``.
+        """
+        results = [[None] * self.nlon for _ in range(self.nlat)]
+        for c, column_groups in enumerate(groups):
+            if column_groups:
+                span = slice(p_start[c], p_start[c + 1])
+                _unpack_tracers(
+                    column_groups,
+                    *(record[span] for record in records),
+                    particles[2][span],
+                    particles[3][span],
+                    None,
+                )
+                results[c // self.nlon][c % self.nlon] = {"groups": column_groups}
+        return results
+
+    def _start_volume_tracers(self, tracers, particle_step_times, t_grid):
+        """Pack the tracers and make the arrays that record them at each output time.
+
+        Parameters
+        ----------
+        tracers : sequence, optional
+            The tracers of each column, as for :meth:`solve`.
+        particle_step_times : array_like, optional
+            Times at which the tracers are moved. Defaults to the output times.
+        t_grid : ndarray
+            Output times, in s.
+
+        Returns
+        -------
+        tuple
+            The flat tracer arrays, their groups, the index of the first tracer of each
+            column, the particle step times and the record arrays.
+        """
+        particles, groups, p_start = self._pack_volume_tracers(tracers)
+        if particle_step_times is None:
+            particle_step_times = t_grid
+        n_tracers = int(p_start[-1])
+        records = (
+            np.full((n_tracers, t_grid.size), np.nan),
+            np.full((n_tracers, t_grid.size), np.nan),
+            np.full((n_tracers, t_grid.size), np.nan),
+            np.zeros((n_tracers, t_grid.size), dtype=bool),
+        )
+        steps = np.ascontiguousarray(particle_step_times, dtype=float)
+        return particles, groups, p_start, steps, records
+
+    def solve(
+        self,
+        t_grid,
+        v_bc,
+        rho_bc,
+        T_bc,
+        bc_times,
+        tracers=None,
+        particle_step_times=None,
+        n_skip=0,
+    ):
         """Advance the volume through the output times.
 
         Each column starts from its boundary state expanding at constant speed.
@@ -3928,15 +4169,24 @@ class CompressibleSolver3D(CompressibleSolver):
             with shape (len(bc_times), nlat, nlon).
         bc_times : array_like
             Sample times of the boundary conditions, in s.
+        tracers : sequence, optional
+            Tracers of each column: one sequence per latitude, of one entry per
+            longitude, each None or the tuple (num_particles, injection_times,
+            release_times, initial_positions) of dictionaries that configure the tracer
+            groups of that column. Each tracer moves out along its own column with the
+            radial velocity there, as in the radial solvers.
+        particle_step_times : array_like, optional
+            Times at which the tracers are moved. Defaults to the output times.
         n_skip : int, optional
             Number of leading output times that are not stored.
 
         Returns
         -------
         dict
-            Output times and radii; and ``'v'``, ``'rho'``, ``'T'``, and the speeds
+            Output times and radii; ``'v'``, ``'rho'``, ``'T'``, and the speeds
             ``'vt'`` towards increasing longitude and ``'vn'`` towards the north, with
-            shape (nlat, len(t_grid) - n_skip, nr, nlon).
+            shape (nlat, len(t_grid) - n_skip, nr, nlon); and ``'particles'``, the
+            tracers of each column, as for :meth:`_unpack_volume_tracers`.
         """
         t_grid = np.ascontiguousarray(t_grid, dtype=float)
         bc_times = np.ascontiguousarray(bc_times, dtype=float)
@@ -3975,6 +4225,9 @@ class CompressibleSolver3D(CompressibleSolver):
         self.time = t_grid[0]
 
         out = np.zeros((self.nlat, 5, len(t_grid) - n_skip, self.nr, self.nlon))
+        particles, groups, p_start, steps, records = self._start_volume_tracers(
+            tracers, particle_step_times, t_grid
+        )
         self.time = _run_hydro_3d(
             self.U,
             self.time,
@@ -4001,6 +4254,10 @@ class CompressibleSolver3D(CompressibleSolver):
             self.reconstruction == "plm",
             self.time_integration == "rk2",
             out,
+            *particles,
+            p_start,
+            steps,
+            *records,
         )
         return {
             "t": t_grid[n_skip:],
@@ -4010,6 +4267,7 @@ class CompressibleSolver3D(CompressibleSolver):
             "T": out[:, 2],
             "vt": out[:, 3],
             "vn": out[:, 4],
+            "particles": self._unpack_volume_tracers(groups, p_start, particles, records),
             "solver_info": {
                 "reconstruction": self.reconstruction,
                 "time_integration": self.time_integration,
